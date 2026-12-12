@@ -6,7 +6,8 @@ popularity.py — группировка историй и скоринг поп
   1. Cross-source  — сколько разных источников освещают историю (0–3)
   2. Wykop.pl      — только если заданы WYKOP_KEY и WYKOP_SECRET (0–3)
   3. Google Trends — неофициальный pytrends, по умолчанию выключен (0–3)
-  4. Свежесть      — опубликовано менее суток назад (0–1)
+  4. Охват         — 3 и больше статей в истории, тема «держится» (0–1).
+     Свежесть не учитывается: выпуск — лучшее за неделю, а не за последний день.
 
 Использование в bot.py:
   from popularity import group_stories, pick_representative, score_story
@@ -234,17 +235,14 @@ def trends_score(article: dict) -> int:
 
 
 # ─────────────────────────────────────────────
-# 4. Свежесть
+# 4. Охват: сколько статей набрала история за неделю
 # ─────────────────────────────────────────────
 
-FRESH_HOURS = 24  # выпуск 2 раза в неделю: «свежая» — за последние сутки
+COVERAGE_MIN_ARTICLES = 3
 
 
-def freshness_score(article: dict) -> int:
-    pub_ts = _pub_ts(article)
-    if not pub_ts:
-        return 0
-    return 1 if (time.time() - pub_ts) / 3600 < FRESH_HOURS else 0
+def coverage_score(story: list[dict]) -> int:
+    return 1 if len(story) >= COVERAGE_MIN_ARTICLES else 0
 
 
 # ─────────────────────────────────────────────
@@ -257,21 +255,21 @@ def score_story(
     use_wykop: bool = True,
     use_trends: bool = False,
 ) -> dict:
-    """Популярность истории 0–10. Свежесть — по самой свежей статье истории."""
+    """Популярность истории 0–10."""
     s_cross  = cross_source_score(story)
     s_wykop  = wykop_score(story) if use_wykop else 0
     s_trends = trends_score(representative) if use_trends else 0
-    s_fresh  = max(freshness_score(a) for a in story)
+    s_cover  = coverage_score(story)
 
-    total = s_cross + s_wykop + s_trends + s_fresh
+    total = s_cross + s_wykop + s_trends + s_cover
     log.info(
         f"Pop {total}/10 | cross={s_cross} wykop={s_wykop} trends={s_trends} "
-        f"fresh={s_fresh} | {len(story)} шт. | {representative['title'][:50]}"
+        f"cover={s_cover} | {len(story)} шт. | {representative['title'][:50]}"
     )
     return {
         "total":        total,
         "cross_source": s_cross,
         "wykop":        s_wykop,
         "trends":       s_trends,
-        "freshness":    s_fresh,
+        "coverage":     s_cover,
     }

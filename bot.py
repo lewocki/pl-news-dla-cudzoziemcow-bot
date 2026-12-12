@@ -4,9 +4,10 @@ Polski B1 News Bot
 Два режима, бот выбирает сам по времени запуска:
   • сбор (каждые 3 часа): прочитать RSS и сохранить новые статьи в базу
     (таблица candidates). Claude не вызывается, ключи не нужны;
-  • выпуск (вторник и пятница, 19:00 по Варшаве): собрать ещё раз, взять все
-    статьи, накопленные с прошлого выпуска → сгруппировать в истории → оценить
-    популярность и релевантность → взять 3–5 лучших → переписать в B1 →
+  • выпуск (пятница, 19:00 по Варшаве) — лучшие новости недели: собрать ещё
+    раз, взять все статьи, накопленные с прошлого выпуска → сгруппировать в
+    истории → оценить популярность и релевантность → взять топ-5
+    (POSTS_PER_DIGEST_MAX) → переписать в B1 →
     опубликовать в Telegram (или напечатать в лог при DRY_RUN=1).
 
 Env vars:
@@ -66,19 +67,19 @@ PREMIUM_TAG_MARKERS   = ["premium", "tvn24+", "tvn24 plus"]
 MIN_TEXT_LENGTH        = 200
 MIN_RELEVANCE_SCORE    = 6   # из 10 — основной порог
 MIN_RELEVANCE_FALLBACK = 4   # добор до минимума в тихие дни; ниже — не публикуем никогда
-POSTS_PER_DAY_MIN      = 3   # постов за один выпуск
-POSTS_PER_DAY_MAX      = 5
+POSTS_PER_DIGEST_MAX   = 5   # топ-N недели; для топ-10 поменять здесь
+POSTS_PER_DIGEST_MIN   = 3   # если сильных историй мало, добор из запасных
 DELAY_BETWEEN_POSTS    = 20  # секунды между постами в Telegram
 
 TIMEZONE             = ZoneInfo("Europe/Warsaw")
-PUBLISH_WEEKDAYS     = {1, 4}  # вторник, пятница (понедельник = 0)
+PUBLISH_WEEKDAYS     = {4}  # пятница (понедельник = 0)
 PUBLISH_HOUR         = 19    # по Варшаве
 PUBLISH_WINDOW_HOURS = 2     # cron в GitHub Actions может опаздывать: 19:00–20:59
 
 # Накопление между выпусками
-CANDIDATE_MAX_AGE_DAYS = 5    # в выпуск берутся статьи, собранные с прошлого выпуска, но не старше
+CANDIDATE_MAX_AGE_DAYS = 8    # статьи с прошлого выпуска, но не старше (неделя + запас)
 CANDIDATE_KEEP_DAYS    = 10   # потом удаляются из базы (база едет в кеш GitHub на каждом запуске)
-MAX_STORIES_TO_SCORE   = 400  # предохранитель расходов на Haiku: лишние отсекаются по популярности
+MAX_STORIES_TO_SCORE   = 1000 # предохранитель расходов на Haiku (~$0.13 за 1000): лишние отсекаются по популярности
 
 B1_MODEL = "claude-sonnet-5-5"
 
@@ -281,7 +282,7 @@ def candidates_since(conn: sqlite3.Connection, dry_run: bool,
 # ─────────────────────────────────────────────
 
 def in_publish_window(now: Optional[datetime] = None) -> bool:
-    """True, если в Варшаве сейчас вторник/пятница, 19:00–20:59 (с учётом летнего времени)."""
+    """True, если в Варшаве сейчас день выпуска (пятница), 19:00–20:59 (с учётом летнего времени)."""
     now = now or datetime.now(timezone.utc)
     local = now.astimezone(TIMEZONE)
     return (local.weekday() in PUBLISH_WEEKDAYS
@@ -421,24 +422,24 @@ def publish_digest(
     publish_one: Callable[[dict], bool],
 ) -> int:
     """
-    Публикует до POSTS_PER_DAY_MAX основных кандидатов. Если вышло меньше
-    POSTS_PER_DAY_MIN, добирает из запасных. Неудачный кандидат (ошибка B1
+    Публикует до POSTS_PER_DIGEST_MAX основных кандидатов. Если вышло меньше
+    POSTS_PER_DIGEST_MIN, добирает из запасных. Неудачный кандидат (ошибка B1
     или Telegram) заменяется следующим. Возвращает число опубликованных.
     """
     count = 0
     for article in primary:
-        if count >= POSTS_PER_DAY_MAX:
+        if count >= POSTS_PER_DIGEST_MAX:
             break
         if publish_one(article):
             count += 1
     for article in fallback:
-        if count >= POSTS_PER_DAY_MIN:
+        if count >= POSTS_PER_DIGEST_MIN:
             break
         log.info(f"Добор до минимума (rel={article['_rel']}): {article['title'][:50]}")
         if publish_one(article):
             count += 1
-    if count < POSTS_PER_DAY_MIN:
-        log.warning(f"Опубликовано {count} < {POSTS_PER_DAY_MIN}: мало подходящих историй")
+    if count < POSTS_PER_DIGEST_MIN:
+        log.warning(f"Опубликовано {count} < {POSTS_PER_DIGEST_MIN}: мало подходящих историй")
     return count
 
 # ─────────────────────────────────────────────

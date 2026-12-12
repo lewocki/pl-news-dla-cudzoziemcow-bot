@@ -102,7 +102,7 @@ def test_send_uses_html_and_no_preview(monkeypatch):
     ("2026-07-03T18:05:00", True),   # пятница, лето, опоздавший cron: 20:05
     ("2026-12-11T17:00:00", False),  # пятница, зима: 17 UTC = 18 Варшава
     ("2026-12-11T18:00:00", True),   # пятница, зима: 18 UTC = 19 Варшава
-    ("2026-12-15T18:00:00", True),   # вторник, зима
+    ("2026-12-15T18:00:00", False),  # вторник — не день выпуска
     ("2026-12-11T20:00:00", False),  # 21:00 — поздно
     ("2026-07-01T17:00:00", False),  # среда — не день выпуска
     ("2026-12-12T18:00:00", False),  # суббота
@@ -387,3 +387,16 @@ def test_rewrite_prompt_has_original_date():
     assert bot.rewrite_to_b1(fake, a)["tytul"]
     prompt = captured["messages"][0]["content"]
     assert "Oryginał opublikowano: 12.12.2026" in prompt and "dziś" in prompt
+
+
+def test_coverage_replaces_freshness():
+    story = [art("Karta pobytu zmiany zasad", s) for s in ("Onet", "TVN24", "RMF24")]
+    pop = popularity.score_story(story[0], story, use_wykop=False)
+    assert pop["coverage"] == 1 and pop["cross_source"] == 2 and pop["total"] == 3
+    assert "freshness" not in pop
+
+
+def test_top10_setting(monkeypatch):
+    monkeypatch.setattr(bot, "POSTS_PER_DIGEST_MAX", 10)
+    primary, fallback = bot.split_candidates(_cands([9] * 12))
+    assert bot.publish_digest(primary, fallback, lambda a: True) == 10
