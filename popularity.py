@@ -6,7 +6,7 @@ popularity.py — группировка историй и скоринг поп
   1. Cross-source  — сколько разных источников освещают историю (0–3)
   2. Wykop.pl      — только если заданы WYKOP_KEY и WYKOP_SECRET (0–3)
   3. Google Trends — неофициальный pytrends, по умолчанию выключен (0–3)
-  4. Свежесть      — опубликовано менее 2 часов назад (0–1)
+  4. Свежесть      — опубликовано менее суток назад (0–1)
 
 Использование в bot.py:
   from popularity import group_stories, pick_representative, score_story
@@ -237,11 +237,14 @@ def trends_score(article: dict) -> int:
 # 4. Свежесть
 # ─────────────────────────────────────────────
 
+FRESH_HOURS = 24  # выпуск 2 раза в неделю: «свежая» — за последние сутки
+
+
 def freshness_score(article: dict) -> int:
     pub_ts = _pub_ts(article)
     if not pub_ts:
         return 0
-    return 1 if (time.time() - pub_ts) / 3600 < 2 else 0
+    return 1 if (time.time() - pub_ts) / 3600 < FRESH_HOURS else 0
 
 
 # ─────────────────────────────────────────────

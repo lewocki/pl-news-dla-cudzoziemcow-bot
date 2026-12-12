@@ -98,11 +98,14 @@ def test_send_uses_html_and_no_preview(monkeypatch):
 # ── п.3: время по Варшаве ──
 
 @pytest.mark.parametrize("utc, expected", [
-    ("2026-07-01T17:00:00", True),   # лето: 17 UTC = 19 Варшава
-    ("2026-07-01T18:05:00", True),   # лето, опоздавший cron: 20:05
-    ("2026-12-12T17:00:00", False),  # зима: 17 UTC = 18 Варшава
-    ("2026-12-12T18:00:00", True),   # зима: 18 UTC = 19 Варшава
-    ("2026-12-12T20:00:00", False),  # 21:00 — поздно
+    ("2026-07-03T17:00:00", True),   # пятница, лето: 17 UTC = 19 Варшава
+    ("2026-07-03T18:05:00", True),   # пятница, лето, опоздавший cron: 20:05
+    ("2026-12-11T17:00:00", False),  # пятница, зима: 17 UTC = 18 Варшава
+    ("2026-12-11T18:00:00", True),   # пятница, зима: 18 UTC = 19 Варшава
+    ("2026-12-15T18:00:00", True),   # вторник, зима
+    ("2026-12-11T20:00:00", False),  # 21:00 — поздно
+    ("2026-07-01T17:00:00", False),  # среда — не день выпуска
+    ("2026-12-12T18:00:00", False),  # суббота
 ])
 def test_publish_window(utc, expected):
     now = datetime.fromisoformat(utc).replace(tzinfo=timezone.utc)
@@ -267,3 +270,120 @@ def test_live_mode_requires_keys(monkeypatch):
     monkeypatch.setenv("FORCE_RUN", "1")
     with pytest.raises(SystemExit):
         bot.main()
+
+
+# ── Накопление между выпусками ──
+
+def _dt(iso):
+    return datetime.fromisoformat(iso).replace(tzinfo=timezone.utc)
+
+
+def test_candidates_accumulate_between_digests(tmp_path):
+    db = bot.init_db(str(tmp_path / "p.db"))
+    a1 = art("Stara wiadomość z soboty", "Onet", url="https://onet.pl/old")
+    a2 = art("Wiadomość z poniedziałku", "TVN24", url="https://tvn24.pl/mon")
+    assert bot.save_candidates(db, [a1], now=_dt("2026-12-12T10:00:00")) == 1
+    assert bot.save_candidates(db, [a1], now=_dt("2026-12-12T13:00:00")) == 0  # повтор из ленты
+    # выпуск в пятницу 11.12 вечером — статьи после него идут в следующий
+    bot.mark_digest_done(db, "2026-12-11", now=_dt("2026-12-11T18:10:00"))
+    bot.save_candidates(db, [a2], now=_dt("2026-12-14T09:00:00"))
+    since = bot.candidates_since(db, dry_run=False, now=_dt("2026-12-15T18:00:00"))
+    assert sorted(a["url"] for a in bot.load_candidates(db, since)) == ["https://onet.pl/old", "https://tvn24.pl/mon"]
+    # опубликованные не возвращаются
+    bot.mark_published(db, "https://onet.pl/old", "x")
+    assert [a["url"] for a in bot.load_candidates(db, since)] == ["https://tvn24.pl/mon"]
+
+
+def test_candidates_before_last_digest_excluded(tmp_path):
+    db = bot.init_db(str(tmp_path / "p.db"))
+    bot.save_candidates(db, [art("Przed wydaniem", "Onet", url="https://onet.pl/1")], now=_dt("2026-12-15T15:00:00"))
+    bot.mark_digest_done(db, "2026-12-15", now=_dt("2026-12-15T18:05:00"))
+    bot.save_candidates(db, [art("Po wydaniu", "Onet", url="https://onet.pl/2")], now=_dt("2026-12-16T09:00:00"))
+    since = bot.candidates_since(db, dry_run=False, now=_dt("2026-12-18T18:00:00"))
+    assert [a["url"] for a in bot.load_candidates(db, since)] == ["https://onet.pl/2"]
+
+
+def test_candidate_age_limit_and_prune(tmp_path):
+    db = bot.init_db(str(tmp_path / "p.db"))
+    bot.save_candidates(db, [art("Bardzo stara", "Onet", url="https://onet.pl/old")], now=_dt("2026-12-01T10:00:00"))
+    since = bot.candidates_since(db, dry_run=False, now=_dt("2026-12-15T18:00:00"))  # выпусков не было
+    assert bot.load_candidates(db, since) == []
+    bot.prune_candidates(db, now=_dt("2026-12-20T00:00:00"))
+    assert db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0] == 0
+
+
+def test_dry_run_digests_do_not_block_live(tmp_path):
+    db = bot.init_db(str(tmp_path / "p.db"))
+    bot.mark_digest_done(db, "2026-12-15", dry_run=True)
+    assert bot.digest_done(db, "2026-12-15", dry_run=True)
+    assert not bot.digest_done(db, "2026-12-15", dry_run=False)
+    assert bot.last_digest_at(db, dry_run=False) is None
+
+
+def test_published_parsed_roundtrip(tmp_path):
+    db = bot.init_db(str(tmp_path / "p.db"))
+    a = art("Z datą", "Onet", url="https://onet.pl/d")
+    a["published_parsed"] = time.gmtime(1765800000)
+    bot.save_candidates(db, [a])
+    loaded = bot.load_candidates(db, "2000-01-01")[0]
+    assert time.mktime(loaded["published_parsed"]) == time.mktime(a["published_parsed"])
+
+
+def test_limit_stories_keeps_most_popular(monkeypatch):
+    monkeypatch.setattr(bot, "MAX_STORIES_TO_SCORE", 2)
+    stories = [{"_pop": p, "_story": [1]} for p in (0, 3, 1)]
+    assert [s["_pop"] for s in bot.limit_stories(stories)] == [3, 1]
+
+
+_ORIG_WINDOW = bot.in_publish_window
+
+
+def _run_main(monkeypatch, tmp_path, now_iso, entries, fake=None):
+    """main() «в момент now_iso» (для проверки дня/часа) с подменённой лентой и Claude."""
+    monkeypatch.setattr(bot, "in_publish_window", lambda now=None: _ORIG_WINDOW(_dt(now_iso)))
+    monkeypatch.setattr(bot, "warsaw_date",
+                        lambda now=None: _dt(now_iso).astimezone(bot.TIMEZONE).date().isoformat())
+    first_feed = bot.RSS_FEEDS[0]["url"]
+    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+        {"title": t, "link": l, "summary": BODY} for t, l in entries] if url == first_feed else []))
+    monkeypatch.setattr(bot.anthropic, "Anthropic",
+                        lambda **kw: fake if fake else pytest.fail("Claude не должен вызываться"))
+    monkeypatch.setattr(bot.httpx, "post", lambda *a, **k: pytest.fail("Telegram в DRY_RUN"))
+    monkeypatch.setattr(bot, "DB_PATH", str(tmp_path / "p.db"))
+    for k in ("FORCE_RUN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHANNEL_ID", "WYKOP_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("DRY_RUN", "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-key-for-tests")
+    bot.main()
+
+
+def test_collect_then_publish_then_skip(monkeypatch, tmp_path, capsys):
+    # Среда: только сбор, Claude не вызывается
+    _run_main(monkeypatch, tmp_path, "2026-12-16T10:00:00",
+              [("Nowe zasady karty pobytu dla cudzoziemców", "https://onet.pl/1")])
+    assert "[DRY_RUN]" not in capsys.readouterr().out
+    # Четверг: ещё сбор
+    _run_main(monkeypatch, tmp_path, "2026-12-17T10:00:00",
+              [("Strajk w PKP: pociągi stoją", "https://onet.pl/2")])
+    # Пятница 19:00: выпуск из накопленного за неделю (лента уже пустая)
+    fake = FakeClaude()
+    _run_main(monkeypatch, tmp_path, "2026-12-18T18:00:00", [], fake=fake)
+    out = capsys.readouterr().out
+    assert out.count("[DRY_RUN]") == 2
+    assert fake.calls.count("claude-haiku-5-5") == 2
+    # Пятница 19:30: повторный запуск в окне выпуск не повторяет
+    fake2 = FakeClaude()
+    _run_main(monkeypatch, tmp_path, "2026-12-18T18:30:00", [], fake=fake2)
+    assert fake2.calls == [] and "[DRY_RUN]" not in capsys.readouterr().out
+
+
+def test_rewrite_prompt_has_original_date():
+    fake = FakeClaude()
+    captured = {}
+    orig = fake._rewrite
+    fake.beta.messages.create = lambda **kw: captured.update(kw) or orig(**kw)
+    a = art("Tytuł", "Onet")
+    a["published_parsed"] = time.gmtime(datetime(2026, 12, 12, 10, tzinfo=timezone.utc).timestamp())
+    assert bot.rewrite_to_b1(fake, a)["tytul"]
+    prompt = captured["messages"][0]["content"]
+    assert "Oryginał opublikowano: 12.12.2026" in prompt and "dziś" in prompt

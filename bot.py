@@ -1,24 +1,28 @@
 """
 Polski B1 News Bot
 ==================
-Запускается по вторникам и пятницам в 19:00 по варшавскому времени
-(дни задаются в cron, .github/workflows/publish.yml).
-Логика: собрать свежие новости → сгруппировать в истории (одна статья на историю)
-→ оценить популярность и релевантность → отсортировать → взять 3–5 лучших
-→ переписать в B1 → опубликовать в Telegram (или напечатать в лог при DRY_RUN=1).
+Два режима, бот выбирает сам по времени запуска:
+  • сбор (каждые 3 часа): прочитать RSS и сохранить новые статьи в базу
+    (таблица candidates). Claude не вызывается, ключи не нужны;
+  • выпуск (вторник и пятница, 19:00 по Варшаве): собрать ещё раз, взять все
+    статьи, накопленные с прошлого выпуска → сгруппировать в истории → оценить
+    популярность и релевантность → взять 3–5 лучших → переписать в B1 →
+    опубликовать в Telegram (или напечатать в лог при DRY_RUN=1).
 
 Env vars:
   ANTHROPIC_API_KEY     обязателен для боевого режима
   TELEGRAM_BOT_TOKEN    обязателен для боевого режима
   TELEGRAM_CHANNEL_ID   обязателен для боевого режима
   DRY_RUN=1             печатать посты в лог, ничего не отправлять и не помечать
-                        опубликованным. Без ANTHROPIC_API_KEY — только список
-                        историй по популярности (проверка RSS, без затрат на API)
-  FORCE_RUN=1           не проверять, что в Варшаве сейчас 19 часов, и не
-                        проверять, был ли уже дайджест сегодня
+                        опубликованным (сбор статей в базу работает как обычно).
+                        Без ANTHROPIC_API_KEY — только список историй по
+                        популярности (проверка RSS, без затрат на API)
+  FORCE_RUN=1           сделать выпуск сейчас: не проверять день и час и то,
+                        был ли уже выпуск сегодня
   WYKOP_KEY, WYKOP_SECRET  необязательны, включают сигнал Wykop
 """
 
+import calendar
 import hashlib
 import html
 import json
@@ -26,7 +30,7 @@ import logging
 import os
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo
 
@@ -62,13 +66,19 @@ PREMIUM_TAG_MARKERS   = ["premium", "tvn24+", "tvn24 plus"]
 MIN_TEXT_LENGTH        = 200
 MIN_RELEVANCE_SCORE    = 6   # из 10 — основной порог
 MIN_RELEVANCE_FALLBACK = 4   # добор до минимума в тихие дни; ниже — не публикуем никогда
-POSTS_PER_DAY_MIN      = 3
+POSTS_PER_DAY_MIN      = 3   # постов за один выпуск
 POSTS_PER_DAY_MAX      = 5
 DELAY_BETWEEN_POSTS    = 20  # секунды между постами в Telegram
 
 TIMEZONE             = ZoneInfo("Europe/Warsaw")
+PUBLISH_WEEKDAYS     = {1, 4}  # вторник, пятница (понедельник = 0)
 PUBLISH_HOUR         = 19    # по Варшаве
 PUBLISH_WINDOW_HOURS = 2     # cron в GitHub Actions может опаздывать: 19:00–20:59
+
+# Накопление между выпусками
+CANDIDATE_MAX_AGE_DAYS = 5    # в выпуск берутся статьи, собранные с прошлого выпуска, но не старше
+CANDIDATE_KEEP_DAYS    = 10   # потом удаляются из базы (база едет в кеш GitHub на каждом запуске)
+MAX_STORIES_TO_SCORE   = 400  # предохранитель расходов на Haiku: лишние отсекаются по популярности
 
 B1_MODEL = "claude-sonnet-5-5"
 
@@ -150,12 +160,30 @@ def init_db(path: str) -> sqlite3.Connection:
     """)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS digests (
-            run_date     TEXT PRIMARY KEY,   -- дата по Варшаве, YYYY-MM-DD
-            created_at   TEXT
+            run_date     TEXT,      -- дата по Варшаве, YYYY-MM-DD
+            dry_run      INTEGER,   -- 1 = пробный выпуск
+            created_at   TEXT,      -- UTC ISO
+            PRIMARY KEY (run_date, dry_run)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS candidates (
+            url_hash     TEXT PRIMARY KEY,
+            url          TEXT,
+            source       TEXT,
+            title        TEXT,
+            body         TEXT,
+            author       TEXT,
+            published_ts REAL,      -- время публикации из RSS (UTC, epoch), может быть NULL
+            first_seen   TEXT       -- когда бот впервые увидел статью (UTC ISO)
         )
     """)
     conn.commit()
     return conn
+
+
+def _now_iso(now: Optional[datetime] = None) -> str:
+    return (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
 
 
 def _url_hash(url: str) -> str:
@@ -172,33 +200,92 @@ def mark_published(conn, url, title, relevance=0, popularity=0):
     conn.execute(
         "INSERT OR IGNORE INTO published VALUES (?,?,?,?,?,?)",
         (_url_hash(url), url, title, relevance, popularity,
-         datetime.now(timezone.utc).isoformat())
+         _now_iso())
     )
     conn.commit()
 
 
-def digest_done(conn: sqlite3.Connection, run_date: str) -> bool:
+def _digest_filter(dry_run: bool) -> str:
+    # Боевой режим смотрит только на боевые выпуски, пробный — на любые
+    return "" if dry_run else " AND dry_run = 0"
+
+
+def digest_done(conn: sqlite3.Connection, run_date: str, dry_run: bool = False) -> bool:
     return conn.execute(
-        "SELECT 1 FROM digests WHERE run_date = ?", (run_date,)
+        "SELECT 1 FROM digests WHERE run_date = ?" + _digest_filter(dry_run), (run_date,)
     ).fetchone() is not None
 
 
-def mark_digest_done(conn: sqlite3.Connection, run_date: str) -> None:
+def mark_digest_done(conn: sqlite3.Connection, run_date: str, dry_run: bool = False,
+                     now: Optional[datetime] = None) -> None:
     conn.execute(
-        "INSERT OR IGNORE INTO digests VALUES (?, ?)",
-        (run_date, datetime.now(timezone.utc).isoformat()),
+        "INSERT OR IGNORE INTO digests VALUES (?, ?, ?)",
+        (run_date, int(dry_run), _now_iso(now)),
     )
     conn.commit()
+
+
+def last_digest_at(conn: sqlite3.Connection, dry_run: bool = False) -> Optional[str]:
+    row = conn.execute(
+        "SELECT MAX(created_at) FROM digests WHERE 1=1" + _digest_filter(dry_run)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def save_candidates(conn: sqlite3.Connection, articles: list[dict],
+                    now: Optional[datetime] = None) -> int:
+    """Сохраняет новые статьи. Уже известные (по URL) не трогает. Возвращает число новых."""
+    seen = _now_iso(now)
+    before = conn.total_changes
+    for a in articles:
+        pub = a.get("published_parsed")
+        pub_ts = float(calendar.timegm(pub)) if pub else None
+        conn.execute(
+            "INSERT OR IGNORE INTO candidates VALUES (?,?,?,?,?,?,?,?)",
+            (_url_hash(a["url"]), a["url"], a["source"], a["title"], a["body"],
+             a.get("author", ""), pub_ts, seen),
+        )
+    conn.commit()
+    return conn.total_changes - before
+
+
+def load_candidates(conn: sqlite3.Connection, since_iso: str) -> list[dict]:
+    """Статьи, впервые увиденные после since_iso и ещё не опубликованные."""
+    rows = conn.execute(
+        "SELECT c.url, c.source, c.title, c.body, c.author, c.published_ts FROM candidates c "
+        "WHERE c.first_seen > ? AND c.url_hash NOT IN (SELECT url_hash FROM published) "
+        "ORDER BY c.first_seen",
+        (since_iso,),
+    ).fetchall()
+    return [{
+        "url": url, "source": source, "title": title, "body": body, "author": author or "",
+        "published_parsed": time.gmtime(ts) if ts else None,
+    } for url, source, title, body, author, ts in rows]
+
+
+def prune_candidates(conn: sqlite3.Connection, now: Optional[datetime] = None) -> None:
+    cutoff = _now_iso((now or datetime.now(timezone.utc)) - timedelta(days=CANDIDATE_KEEP_DAYS))
+    conn.execute("DELETE FROM candidates WHERE first_seen < ?", (cutoff,))
+    conn.commit()
+
+
+def candidates_since(conn: sqlite3.Connection, dry_run: bool,
+                     now: Optional[datetime] = None) -> str:
+    """С какого момента брать статьи: с прошлого выпуска, но не дальше CANDIDATE_MAX_AGE_DAYS."""
+    floor = _now_iso((now or datetime.now(timezone.utc)) - timedelta(days=CANDIDATE_MAX_AGE_DAYS))
+    last = last_digest_at(conn, dry_run)
+    return max(floor, last) if last else floor
 
 # ─────────────────────────────────────────────
 # Время публикации
 # ─────────────────────────────────────────────
 
 def in_publish_window(now: Optional[datetime] = None) -> bool:
-    """True, если в Варшаве сейчас 19:00–20:59 (с учётом летнего/зимнего времени)."""
+    """True, если в Варшаве сейчас вторник/пятница, 19:00–20:59 (с учётом летнего времени)."""
     now = now or datetime.now(timezone.utc)
     local = now.astimezone(TIMEZONE)
-    return PUBLISH_HOUR <= local.hour < PUBLISH_HOUR + PUBLISH_WINDOW_HOURS
+    return (local.weekday() in PUBLISH_WEEKDAYS
+            and PUBLISH_HOUR <= local.hour < PUBLISH_HOUR + PUBLISH_WINDOW_HOURS)
 
 
 def warsaw_date(now: Optional[datetime] = None) -> str:
@@ -295,6 +382,15 @@ def build_stories(articles: list[dict]) -> list[dict]:
     return reps
 
 
+def limit_stories(stories: list[dict]) -> list[dict]:
+    """Не больше MAX_STORIES_TO_SCORE историй: при переборе отсекаются наименее популярные."""
+    if len(stories) <= MAX_STORIES_TO_SCORE:
+        return stories
+    log.warning(f"Историй {len(stories)} > {MAX_STORIES_TO_SCORE}: оцениваю только самые популярные")
+    ordered = sorted(stories, key=lambda a: (a["_pop"], len(a["_story"])), reverse=True)
+    return ordered[:MAX_STORIES_TO_SCORE]
+
+
 def rank_stories(claude: anthropic.Anthropic, stories: list[dict]) -> list[dict]:
     """Оценивает релевантность и сортирует по total = rel*2 + pop (максимум 30)."""
     log.info(f"Оцениваю релевантность {len(stories)} историй...")
@@ -350,7 +446,17 @@ def publish_digest(
 # ─────────────────────────────────────────────
 
 def rewrite_to_b1(client: anthropic.Anthropic, article: dict) -> Optional[dict]:
-    prompt = f"Przepisz na B1:\n\nTytuł: {article['title']}\n\n{article['body']}"
+    pub = article.get("published_parsed")
+    date_note = ""
+    if pub:
+        pub_local = datetime.fromtimestamp(calendar.timegm(pub), timezone.utc).astimezone(TIMEZONE)
+        date_note = (
+            f"Oryginał opublikowano: {pub_local:%d.%m.%Y}. "
+            f"Post ukaże się: {datetime.now(TIMEZONE):%d.%m.%Y}. "
+            "Nie używaj słów „dziś”, „wczoraj”, „jutro” w znaczeniu z oryginału – "
+            "podaj dzień tygodnia albo datę.\n\n"
+        )
+    prompt = f"{date_note}Przepisz na B1:\n\nTytuł: {article['title']}\n\n{article['body']}"
     try:
         response = client.beta.messages.create(
             model=B1_MODEL,
@@ -444,33 +550,40 @@ def main():
     tg_token      = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     tg_channel    = os.environ.get("TELEGRAM_CHANNEL_ID", "")
 
-    log.info(f"── Запуск Polski B1 Bot (дайджест){' [DRY_RUN]' if dry_run else ''} ──")
+    publish_now = force_run or in_publish_window()
+    mode = "выпуск" if publish_now else "сбор"
+    log.info(f"── Polski B1 Bot: {mode}{' [DRY_RUN]' if dry_run else ''} ──")
 
-    if not force_run and not in_publish_window():
-        local = datetime.now(timezone.utc).astimezone(TIMEZONE)
-        log.info(f"В Варшаве {local:%H:%M}, публикация в {PUBLISH_HOUR}:00. Пропуск.")
-        return
-
-    if not dry_run and not all([anthropic_key, tg_token, tg_channel]):
+    if publish_now and not dry_run and not all([anthropic_key, tg_token, tg_channel]):
         log.error("Не заданы переменные окружения (или используйте DRY_RUN=1)")
         raise SystemExit(1)
 
     db    = init_db(DB_PATH)
     today = warsaw_date()
 
-    if not dry_run and not force_run and digest_done(db, today):
-        log.info(f"Дайджест за {today} уже опубликован. Пропуск.")
+    # 1. Сбор: при каждом запуске, без вызовов Claude
+    fetched = fetch_articles(RSS_FEEDS)
+    added = save_candidates(db, fetched)
+    prune_candidates(db)
+    total = db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]
+    log.info(f"Из лент: {len(fetched)}, новых в базе: {added}, всего в базе: {total}")
+
+    if not publish_now:
         return
 
-    # 1. Собираем статьи и группируем в истории
-    all_articles = fetch_articles(RSS_FEEDS)
-    new_articles = [a for a in all_articles if not is_published(db, a["url"])]
-    log.info(f"Всего: {len(all_articles)}, новых: {len(new_articles)}")
-    if not new_articles:
+    # 2. Выпуск
+    if not force_run and digest_done(db, today, dry_run):
+        log.info(f"Выпуск за {today} уже был. Пропуск.")
+        return
+
+    since = candidates_since(db, dry_run)
+    articles = load_candidates(db, since)
+    log.info(f"Кандидатов с {since[:16]} UTC: {len(articles)}")
+    if not articles:
         log.info("Нет новых статей. Завершение.")
         return
 
-    stories = build_stories(new_articles)
+    stories = build_stories(articles)
 
     if not anthropic_key:
         # DRY_RUN без ключа: только проверка лент, без вызовов API
@@ -483,14 +596,14 @@ def main():
 
     claude = anthropic.Anthropic(api_key=anthropic_key)
 
-    # 2. Оцениваем и сортируем
-    ranked = rank_stories(claude, stories)
+    # 3. Оцениваем и сортируем
+    ranked = rank_stories(claude, limit_stories(stories))
     primary, fallback = split_candidates(ranked)
     if not primary and not fallback:
         log.info("Нет историй, прошедших фильтр релевантности.")
         return
 
-    # 3. Переписываем и публикуем
+    # 4. Переписываем и публикуем
     state = {"sent": 0}
 
     def publish_one(article: dict) -> bool:
@@ -517,15 +630,19 @@ def main():
         state["sent"] += 1
         if state["sent"] == 1:
             mark_digest_done(db, today)
-        # Помечаем все статьи истории, чтобы копии из других источников не вышли завтра
+        # Помечаем все статьи истории, чтобы копии из других источников не вышли позже
         for a in article["_story"]:
             mark_published(db, a["url"], a["title"],
                            relevance=article["_rel"], popularity=article["_pop"])
         return True
 
     count = publish_digest(primary, fallback, publish_one)
+    # Пробный выпуск по расписанию тоже отмечаем: иначе второй запуск в окне
+    # повторит его (и расходы), а следующий выпуск не сдвинет окно кандидатов.
+    # Ручной пробный запуск (FORCE_RUN) расписание не трогает.
+    if dry_run and count and not force_run:
+        mark_digest_done(db, today, dry_run=True)
     log.info(f"── Готово. {'Подготовлено (DRY_RUN)' if dry_run else 'Опубликовано'}: {count} ──")
-
 
 if __name__ == "__main__":
     main()
