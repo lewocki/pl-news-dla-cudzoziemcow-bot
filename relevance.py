@@ -1,7 +1,9 @@
 """
-relevance.py — оценка полезности новости для IT-экспата в Польше
-================================================================
-Использует Claude API для оценки релевантности от 1 до 10.
+relevance.py — оценка важности новости
+=======================================
+Claude оценивает, насколько новость важна для Польши и людей, которые там
+живут (1–10). Не «польза для экспата», а общая значимость: выпуск — главное
+за неделю для тех, кто учит польский.
 Это дешевле и умнее keyword-фильтров: Claude понимает контекст.
 
 Модель: Claude Haiku 5.5 (самая дешёвая, задача простая). Оценивается только
@@ -22,55 +24,30 @@ RELEVANCE_MODEL = "claude-haiku-5-5"
 log = logging.getLogger("b1bot.relevance")
 
 # ─────────────────────────────────────────────
-# Промпт оценки релевантности
+# Промпт оценки важности
 # ─────────────────────────────────────────────
 
-RELEVANCE_SYSTEM = """Jesteś filtrem wiadomości dla IT ekspatów mieszkających w Polsce (głównie Białorusini, Ukraińcy, Rosjanie).
+RELEVANCE_SYSTEM = """Jesteś redaktorem tygodniowego przeglądu najważniejszych wiadomości z Polski.
+Czytelnicy to dorośli, którzy uczą się języka polskiego i chcą wiedzieć, co ważnego dzieje się w Polsce.
 
-Oceń przydatność wiadomości w skali 1-10.
+Oceń WAGĘ wiadomości w skali 1-10: jak bardzo ta wiadomość jest ważna dla Polski i ludzi, którzy tu mieszkają.
 
-WYSOKI PRIORYTET (7-10):
-Prawo i legalizacja:
-- Zmiany w przepisach dotyczących pobytu, wiz, Karta Pobytu, legalizacja pracy
-- Zmiany podatkowe: PIT, VAT, podatek od kryptowalut, B2B, umowy o pracę
-- Zmiany w prawie pracy, ubezpieczenia społeczne (ZUS), NFZ
+WYSOKA WAGA (7-10):
+- Decyzje, które zmieniają życie wielu ludzi: nowe prawo, podatki, ceny, zdrowie, szkoły, transport, praca
+- Najważniejsze wydarzenia polityczne w kraju: wybory, rząd, Sejm, prezydent (decyzje, nie kłótnie)
+- Gospodarka: inflacja, kurs złotego, stopy procentowe, duże firmy i rynek pracy
+- Ważne wydarzenia na świecie, które dotyczą Polski: wojna w Ukrainie, Unia Europejska, NATO, sąsiedzi
+- Katastrofy, ostrzeżenia, zagrożenia dla zdrowia i bezpieczeństwa
+- Wydarzenia, o których mówi cała Polska (także kultura, nauka, sport – tylko naprawdę wielkie)
 
-Finanse i koszty życia:
-- Kursy walut (PLN/EUR/USD), inflacja, zmiany cen
-- Zmiany cen energii, gazu, czynszu, transportu
-- Zmiany opłat bankowych, limity przelewów
+NISKA WAGA (1-3):
+- Kłótnie polityków bez skutków, plotki, sensacje, celebryci
+- Zwykłe wyniki sportowe
+- Drobne wiadomości lokalne
+- Reklamy, promocje, poradniki, horoskopy
+- Wypadki bez szerszego znaczenia
 
-Rynek IT:
-- Nowe biura dużych firm IT w Polsce (wrocław, kraków, warszawa, gdańsk, poznań)
-- Zmiany warunków pracy zdalnej, kontraktów B2B
-- Dotacje i programy dla startupów, AI, rynek pracy w IT
-- Cyberbezpieczeństwo wpływające na użytkowników końcowych
-
-Życie w mieście:
-- Duże imprezy miejskie, festiwale, koncerty, wystawy
-- Zmiany w komunikacji miejskiej (ZTM, PKP) — strajki, opóźnienia, nowe linie
-- Zamknięcia dróg, remonty wpływające na codzienne życie
-- Nowe restauracje / miejsca kulturalne (duże otwarcia)
-
-Zdrowie i bezpieczeństwo:
-- Zmiany w NFZ, dostępność lekarzy, refundacje leków
-- Ostrzeżenia pogodowe, klęski żywiołowe
-- Epidemie, zagrożenia zdrowotne
-
-Wiadomości z Białorusi i Ukrainy:
-- Ważne wydarzenia polityczne wpływające na diasporę
-- Zmiany w możliwości przekazów pieniężnych do Białorusi/Ukrainy
-- Zmiany w dokumentach podróży, wizy
-
-NISKI PRIORYTET (1-3):
-- Polityka krajowa bez wpływu na codzienne życie (spory partyjne)
-- Sport (mecze, wyniki) — chyba że wielkie wydarzenie
-- Sensacje i plotki celebrytów
-- Wiadomości lokalne bez znaczenia dla ekspata
-- Reklamy, promocje sklepów
-- Wypadki drogowe bez ofiar
-
-ŚREDNI PRIORYTET (4-6): wszystko pomiędzy
+ŚREDNIA WAGA (4-6): wszystko pomiędzy
 
 Odpowiedz TYLKO jako JSON:
 {"score": 7, "reason": "krótkie uzasadnienie po rosyjsku (1 zdanie)"}"""
@@ -78,14 +55,14 @@ Odpowiedz TYLKO jako JSON:
 
 def relevance_score(client, article: dict) -> dict:
     """
-    Оценивает релевантность статьи для IT-экспата.
+    Оценивает важность новости (1–10).
 
     Принимает:
       client   — anthropic.Anthropic instance
       article  — dict с полями title, body, source
 
     Возвращает:
-      {"score": 7, "reason": "Изменения в правилах ВНЖ..."}
+      {"score": 7, "reason": "Сейм принял закон о ..."}
     """
     # Используем только заголовок + начало текста — дешевле
     snippet = article.get("body", "")[:300].strip()

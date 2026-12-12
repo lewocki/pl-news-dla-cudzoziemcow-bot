@@ -6,8 +6,9 @@ Polski B1 News Bot
     (таблица candidates). Claude не вызывается, ключи не нужны;
   • выпуск (пятница, 19:00 по Варшаве) — лучшие новости недели: собрать ещё
     раз, взять все статьи, накопленные с прошлого выпуска → сгруппировать в
-    истории → оценить популярность и релевантность → взять топ-5
-    (POSTS_PER_DIGEST_MAX) → переписать в B1 →
+    истории → оценить популярность и важность → короткий список → Claude
+    выбирает топ-5 (POSTS_PER_DIGEST_MAX) на разные темы → переписать в B1 →
+    пост-оглавление «Top 5 tygodnia» + посты 1/5…5/5 →
     опубликовать в Telegram (или напечатать в лог при DRY_RUN=1).
 
 Env vars:
@@ -31,7 +32,7 @@ import logging
 import os
 import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date as date_cls, datetime, timedelta, timezone
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo
 
@@ -65,10 +66,10 @@ PREMIUM_TITLE_MARKERS = ["tvn24+", "onet premium", "[premium]", "(premium)"]
 PREMIUM_TAG_MARKERS   = ["premium", "tvn24+", "tvn24 plus"]
 
 MIN_TEXT_LENGTH        = 200
-MIN_RELEVANCE_SCORE    = 6   # из 10 — основной порог
-MIN_RELEVANCE_FALLBACK = 4   # добор до минимума в тихие дни; ниже — не публикуем никогда
+MIN_RELEVANCE_SCORE    = 6   # важность из 10 — основной порог
+MIN_RELEVANCE_FALLBACK = 4   # если сильных историй меньше топ-N, добор из 4–5; ниже — никогда
 POSTS_PER_DIGEST_MAX   = 5   # топ-N недели; для топ-10 поменять здесь
-POSTS_PER_DIGEST_MIN   = 3   # если сильных историй мало, добор из запасных
+SHORTLIST_MIN_SIZE     = 20  # короткий список для финального выбора: max(20, 3 × топ-N)
 DELAY_BETWEEN_POSTS    = 20  # секунды между постами в Telegram
 
 TIMEZONE             = ZoneInfo("Europe/Warsaw")
@@ -81,7 +82,8 @@ CANDIDATE_MAX_AGE_DAYS = 8    # статьи с прошлого выпуска,
 CANDIDATE_KEEP_DAYS    = 10   # потом удаляются из базы (база едет в кеш GitHub на каждом запуске)
 MAX_STORIES_TO_SCORE   = 1000 # предохранитель расходов на Haiku (~$0.13 за 1000): лишние отсекаются по популярности
 
-B1_MODEL = "claude-sonnet-5-5"
+B1_MODEL     = "claude-sonnet-5-5"
+EDITOR_MODEL = "claude-sonnet-5-5"   # финальный выбор топа недели
 
 DB_PATH = "published.db"
 
@@ -101,7 +103,7 @@ log = logging.getLogger("b1bot")
 # ─────────────────────────────────────────────
 
 SYSTEM_PROMPT = """Jesteś redaktorem językowym dla uczących się języka polskiego na poziomie B1.
-Piszesz dla obcokrajowców mieszkających w Polsce (głównie IT ekspatów).
+Piszesz dla dorosłych, którzy uczą się języka polskiego.
 
 ## Wymagania poziomu B1 (CEFR) – stosuj je ściśle:
 
@@ -407,40 +409,115 @@ def rank_stories(claude: anthropic.Anthropic, stories: list[dict]) -> list[dict]
     return sorted(stories, key=lambda a: a["_total_score"], reverse=True)
 
 
-def split_candidates(ranked: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Основные кандидаты (rel >= 6) и запасные для добора до минимума (4 <= rel < 6)."""
-    primary  = [a for a in ranked if a["_rel"] >= MIN_RELEVANCE_SCORE]
-    fallback = [a for a in ranked
-                if MIN_RELEVANCE_FALLBACK <= a["_rel"] < MIN_RELEVANCE_SCORE]
-    log.info(f"Основных кандидатов: {len(primary)}, запасных: {len(fallback)}")
-    return primary, fallback
+def build_shortlist(ranked: list[dict]) -> list[dict]:
+    """
+    Короткий список для финального выбора: сильные истории (важность >= 6) по
+    убыванию total. Средние (4–5) добавляются, только если сильных меньше топ-N.
+    """
+    size   = max(SHORTLIST_MIN_SIZE, 3 * POSTS_PER_DIGEST_MAX)
+    strong = [a for a in ranked if a["_rel"] >= MIN_RELEVANCE_SCORE]
+    weak   = [a for a in ranked if MIN_RELEVANCE_FALLBACK <= a["_rel"] < MIN_RELEVANCE_SCORE]
+    shortlist = strong[:size]
+    if len(strong) < POSTS_PER_DIGEST_MAX:
+        shortlist += weak[:size - len(shortlist)]
+    log.info(f"Короткий список: {len(shortlist)} (сильных {len(strong)}, средних {len(weak)})")
+    return shortlist
 
 
-def publish_digest(
-    primary: list[dict],
-    fallback: list[dict],
-    publish_one: Callable[[dict], bool],
-) -> int:
+EDITOR_SYSTEM = """Jesteś redaktorem tygodniowego przeglądu najważniejszych wiadomości z Polski.
+Czytelnicy to dorośli, którzy uczą się języka polskiego.
+
+Dostajesz listę kandydatów z ostatniego tygodnia. Wybierz {n} NAJWAŻNIEJSZYCH wiadomości tygodnia.
+
+Zasady:
+- Ważność = jak bardzo wydarzenie wpływa na Polskę i życie ludzi, którzy tu mieszkają, i jak dużo się o nim mówi.
+- Każda wybrana wiadomość musi być o INNEJ sprawie. Jeśli kilka pozycji dotyczy tej samej sprawy
+  (także kolejnych etapów, np. „Sejm uchwalił” i „prezydent podpisał”), wybierz najwyżej jedną – najpełniejszą.
+- Ułóż wybrane od najważniejszej do mniej ważnej.
+- Wybierz dokładnie {n} pozycji (mniej tylko wtedy, gdy na liście jest mniej różnych spraw).
+
+Odpowiedz TYLKO jako JSON:
+{{"wybrane": [3, 1, 7], "uzasadnienie": "krótko po rosyjsku, dlaczego te"}}"""
+
+
+def _editor_item(i: int, a: dict) -> str:
+    story = a.get("_story") or [a]
+    sources = ", ".join(sorted({x["source"] for x in story}))
+    pub = a.get("published_parsed")
+    date = (datetime.fromtimestamp(calendar.timegm(pub), timezone.utc)
+            .astimezone(TIMEZONE).strftime("%d.%m") if pub else "?")
+    other_titles = [x["title"] for x in story if x is not a][:2]
+    snippet = " ".join(a.get("body", "")[:300].split())
+    lines = [f"[{i}] {a['title']}",
+             f"    data: {date} | źródła: {sources} | artykułów: {len(story)} | ocena wagi: {a.get('_rel', '?')}/10"]
+    if other_titles:
+        lines.append("    inne tytuły: " + " / ".join(other_titles))
+    lines.append(f"    {snippet}")
+    return "\n".join(lines)
+
+
+def select_top(client: anthropic.Anthropic, shortlist: list[dict], n: int) -> list[dict]:
     """
-    Публикует до POSTS_PER_DIGEST_MAX основных кандидатов. Если вышло меньше
-    POSTS_PER_DIGEST_MIN, добирает из запасных. Неудачный кандидат (ошибка B1
-    или Telegram) заменяется следующим. Возвращает число опубликованных.
+    Финальный выбор топ-N недели: Claude сравнивает истории между собой,
+    выбирает самые важные на разные темы и упорядочивает их.
+    При любой ошибке — первые N по total (выпуск не срывается).
     """
-    count = 0
-    for article in primary:
-        if count >= POSTS_PER_DIGEST_MAX:
+    if len(shortlist) <= 1:
+        return shortlist[:n]
+    fallback = shortlist[:n]
+    prompt = "Kandydaci:\n\n" + "\n\n".join(_editor_item(i, a) for i, a in enumerate(shortlist, 1))
+    try:
+        response = client.beta.messages.create(
+            model=EDITOR_MODEL,
+            max_tokens=4000,
+            system=EDITOR_SYSTEM.format(n=n),
+            messages=[{"role": "user", "content": prompt}],
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        )
+        if response.stop_reason in ("refusal", "max_tokens"):
+            raise ValueError(f"stop_reason={response.stop_reason}")
+        raw = "".join(b.text for b in response.content if b.type == "text").strip()
+        raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        data = json.loads(raw)
+        picked, seen = [], set()
+        for idx in data.get("wybrane", []):
+            if isinstance(idx, int) and 1 <= idx <= len(shortlist) and idx not in seen:
+                seen.add(idx)
+                picked.append(shortlist[idx - 1])
+        if not picked:
+            raise ValueError("пустой выбор")
+        log.info(f"Редактор выбрал {len(picked)}: {data.get('uzasadnienie', '')}")
+        return picked[:n]
+    except Exception as e:
+        log.warning(f"Финальный выбор не удался ({e}), беру первые {n} по баллам")
+        return fallback
+
+
+def prepare_digest(
+    selected: list[dict],
+    backups: list[dict],
+    rewrite: Callable[[dict], Optional[dict]],
+) -> list[tuple[dict, dict]]:
+    """
+    Переписывает выбранные истории в B1. Если переписать не удалось, берёт
+    следующую из запасных (по баллам). Возвращает до POSTS_PER_DIGEST_MAX пар
+    (статья, B1-текст) в порядке топа.
+    """
+    ready: list[tuple[dict, dict]] = []
+    for article in selected + backups:
+        if len(ready) >= POSTS_PER_DIGEST_MAX:
             break
-        if publish_one(article):
-            count += 1
-    for article in fallback:
-        if count >= POSTS_PER_DIGEST_MIN:
-            break
-        log.info(f"Добор до минимума (rel={article['_rel']}): {article['title'][:50]}")
-        if publish_one(article):
-            count += 1
-    if count < POSTS_PER_DIGEST_MIN:
-        log.warning(f"Опубликовано {count} < {POSTS_PER_DIGEST_MIN}: мало подходящих историй")
-    return count
+        if article not in selected:
+            log.info(f"Замена из запасных (rel={article['_rel']}): {article['title'][:50]}")
+        b1 = rewrite(article)
+        if b1:
+            ready.append((article, b1))
+        else:
+            log.warning(f"Пропуск (ошибка B1): {article['title'][:50]}")
+    if len(ready) < POSTS_PER_DIGEST_MAX:
+        log.warning(f"Готово {len(ready)} из {POSTS_PER_DIGEST_MAX}: мало подходящих историй")
+    return ready
 
 # ─────────────────────────────────────────────
 # B1 rewrite
@@ -489,8 +566,10 @@ def _e(text) -> str:
     return html.escape(str(text), quote=True)
 
 
-def format_post(b1: dict, source: str, url: str, pop_score: int = 0, author: str = "") -> str:
+def format_post(b1: dict, source: str, url: str, pop_score: int = 0, author: str = "",
+                position: Optional[tuple[int, int]] = None) -> str:
     emoji     = b1.get("emoji") or "📰"
+    number    = f"<b>{position[0]}/{position[1]}</b> · " if position else ""
     hot_badge = " 🔥" if pop_score >= 7 else (" 📈" if pop_score >= 5 else "")
 
     words = [s for s in (b1.get("slowniczek") or [])
@@ -500,12 +579,27 @@ def format_post(b1: dict, source: str, url: str, pop_score: int = 0, author: str
     )
 
     return (
-        f"{_e(emoji)} <b>{_e(b1['tytul'])}</b>{hot_badge}\n\n"
+        f"{number}{_e(emoji)} <b>{_e(b1['tytul'])}</b>{hot_badge}\n\n"
         f"{_e(b1['tekst'])}\n\n"
         + (f"📖 <b>Słowniczek:</b>\n{slowniczek}\n\n" if slowniczek else "")
         + f'🔗 <a href="{_e(url)}">Przeczytaj oryginał — {_e(source)}</a>\n'
         + (f"✍️ Autor: {_e(author)}\n" if author else "")
         + "\n#polskiB1 #nauka_polskiego"
+    )
+
+def format_header(items: list[dict], today: date_cls) -> str:
+    """Пост-оглавление выпуска: «Top 5 tygodnia» и B1-заголовки по порядку."""
+    week_start = today - timedelta(days=6)
+    lines = "\n".join(
+        f"{i}. {_e(b1.get('emoji') or '📰')} {_e(b1['tytul'])}"
+        for i, b1 in enumerate(items, 1)
+    )
+    return (
+        f"🗞 <b>Top {len(items)} tygodnia</b>\n"
+        f"<i>Najważniejsze wiadomości: {week_start:%d.%m}–{today:%d.%m.%Y}</i>\n\n"
+        f"{lines}\n\n"
+        "Każda wiadomość – w osobnym poście poniżej, ze słowniczkiem.\n\n"
+        "#polskiB1 #nauka_polskiego"
     )
 
 # ─────────────────────────────────────────────
@@ -597,53 +691,65 @@ def main():
 
     claude = anthropic.Anthropic(api_key=anthropic_key)
 
-    # 3. Оцениваем и сортируем
+    # 3. Оцениваем важность и выбираем топ недели
     ranked = rank_stories(claude, limit_stories(stories))
-    primary, fallback = split_candidates(ranked)
-    if not primary and not fallback:
-        log.info("Нет историй, прошедших фильтр релевантности.")
+    shortlist = build_shortlist(ranked)
+    if not shortlist:
+        log.info("Нет историй, прошедших порог важности.")
+        return
+    selected = select_top(claude, shortlist, POSTS_PER_DIGEST_MAX)
+    backups  = [a for a in shortlist if a not in selected]
+
+    # 4. Переписываем в B1 (до отправки: оглавлению нужны готовые заголовки)
+    ready = prepare_digest(selected, backups, lambda a: rewrite_to_b1(claude, a))
+    if not ready:
+        log.error("Ни одну историю не удалось переписать. Выпуск отменён.")
         return
 
-    # 4. Переписываем и публикуем
-    state = {"sent": 0}
+    n = len(ready)
+    header = format_header([b1 for _, b1 in ready], datetime.now(TIMEZONE).date())
+    posts = [
+        (article, format_post(b1, article["source"], article["url"],
+                              pop_score=article["_pop"],
+                              author=article.get("author", ""),
+                              position=(i, n)))
+        for i, (article, b1) in enumerate(ready, 1)
+    ]
 
-    def publish_one(article: dict) -> bool:
-        b1 = rewrite_to_b1(claude, article)
-        if not b1:
-            log.warning(f"Пропуск (ошибка B1): {article['title'][:50]}")
-            return False
-        post = format_post(b1, article["source"], article["url"],
-                           pop_score=article["_pop"],
-                           author=article.get("author", ""))
-
-        if dry_run:
+    # 5. Публикуем: оглавление, затем посты 1/N…N/N
+    if dry_run:
+        print(f"\n{'═' * 60}\n[DRY_RUN] Оглавление\n{'─' * 60}\n{header}\n{'═' * 60}")
+        for article, post in posts:
             print(f"\n{'═' * 60}\n[DRY_RUN] score={article['_total_score']} "
                   f"rel={article['_rel']} pop={article['_pop']} | {article['_rel_reason']}\n"
                   f"{'─' * 60}\n{post}\n{'═' * 60}")
-            return True
+        # Пробный выпуск по расписанию тоже отмечаем: иначе второй запуск в окне
+        # повторит его (и расходы), а следующий выпуск не сдвинет окно кандидатов.
+        # Ручной пробный запуск (FORCE_RUN) расписание не трогает.
+        if not force_run:
+            mark_digest_done(db, today, dry_run=True)
+        log.info(f"── Готово. Подготовлено (DRY_RUN): оглавление + {n} ──")
+        return
 
-        if state["sent"]:
-            log.info(f"Пауза {DELAY_BETWEEN_POSTS}с…")
-            time.sleep(DELAY_BETWEEN_POSTS)
+    if send_to_telegram(tg_token, tg_channel, header):
+        mark_digest_done(db, today)
+    else:
+        log.warning("Оглавление не отправлено, публикую посты без него")
+
+    sent = 0
+    for article, post in posts:
+        log.info(f"Пауза {DELAY_BETWEEN_POSTS}с…")
+        time.sleep(DELAY_BETWEEN_POSTS)
         if not send_to_telegram(tg_token, tg_channel, post):
-            return False
-
-        state["sent"] += 1
-        if state["sent"] == 1:
-            mark_digest_done(db, today)
+            continue
+        sent += 1
+        mark_digest_done(db, today)  # повторная отметка безопасна (INSERT OR IGNORE)
         # Помечаем все статьи истории, чтобы копии из других источников не вышли позже
         for a in article["_story"]:
             mark_published(db, a["url"], a["title"],
                            relevance=article["_rel"], popularity=article["_pop"])
-        return True
+    log.info(f"── Готово. Опубликовано: {sent}/{n} ──")
 
-    count = publish_digest(primary, fallback, publish_one)
-    # Пробный выпуск по расписанию тоже отмечаем: иначе второй запуск в окне
-    # повторит его (и расходы), а следующий выпуск не сдвинет окно кандидатов.
-    # Ручной пробный запуск (FORCE_RUN) расписание не трогает.
-    if dry_run and count and not force_run:
-        mark_digest_done(db, today, dry_run=True)
-    log.info(f"── Готово. {'Подготовлено (DRY_RUN)' if dry_run else 'Опубликовано'}: {count} ──")
 
 if __name__ == "__main__":
     main()

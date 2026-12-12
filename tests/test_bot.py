@@ -119,32 +119,39 @@ def test_digest_guard(tmp_path):
     assert bot.digest_done(db, "2026-12-12")
 
 
-# ── п.4: минимум 3 поста ──
+# ── Отбор топа недели: короткий список, редактор, замены ──
 
 def _cands(rels):
-    return [{"_rel": r, "_total_score": r * 2, "title": f"t{i}"} for i, r in enumerate(rels)]
+    return [{"_rel": r, "_total_score": r * 2, "_pop": 0, "title": f"t{i}", "body": "",
+             "source": "Onet", "published_parsed": None} for i, r in enumerate(rels)]
 
 
-def test_minimum_filled_from_fallback():
-    ranked = _cands([9, 7, 5, 5, 4, 3, 2])
-    primary, fallback = bot.split_candidates(ranked)
-    published = []
-    n = bot.publish_digest(primary, fallback, lambda a: published.append(a) or True)
-    assert n == 3 and [a["_rel"] for a in published] == [9, 7, 5]
+def test_shortlist_strong_only_when_enough():
+    sl = bot.build_shortlist(_cands([9, 8, 8, 7, 7, 6, 5, 4]))
+    assert [a["_rel"] for a in sl] == [9, 8, 8, 7, 7, 6]
 
 
-def test_maximum_and_failed_rewrite_replaced():
-    ranked = _cands([10, 9, 9, 8, 8, 7, 7, 6])
-    primary, fallback = bot.split_candidates(ranked)
-    published = []
-    n = bot.publish_digest(primary, fallback,
-                           lambda a: a["title"] != "t1" and (published.append(a) or True))
-    assert n == 5 and "t1" not in [a["title"] for a in published]
+def test_shortlist_adds_medium_when_few_strong():
+    sl = bot.build_shortlist(_cands([9, 7, 5, 5, 4, 3, 2]))
+    assert [a["_rel"] for a in sl] == [9, 7, 5, 5, 4]   # 3 и ниже — никогда
 
 
-def test_never_below_fallback_threshold():
-    primary, fallback = bot.split_candidates(_cands([3, 2, 1]))
-    assert bot.publish_digest(primary, fallback, lambda a: True) == 0
+def test_shortlist_size(monkeypatch):
+    assert len(bot.build_shortlist(_cands([9] * 50))) == 20
+    monkeypatch.setattr(bot, "POSTS_PER_DIGEST_MAX", 10)
+    assert len(bot.build_shortlist(_cands([9] * 50))) == 30
+
+
+def test_prepare_digest_replaces_failed_rewrite():
+    c = _cands([10, 9, 9, 8, 8, 7, 7, 6])
+    selected, backups = c[:5], c[5:]
+    ready = bot.prepare_digest(selected, backups,
+                               lambda a: None if a["title"] == "t1" else {"tytul": a["title"]})
+    assert [a["title"] for a, _ in ready] == ["t0", "t2", "t3", "t4", "t5"]
+
+
+def test_prepare_digest_nothing_below_threshold():
+    assert bot.build_shortlist(_cands([3, 2, 1])) == []
 
 
 # ── п.5: платные материалы ──
@@ -186,7 +193,8 @@ def test_wykop_url_match_is_exact(monkeypatch):
 # ── DRY_RUN: полный прогон без отправки ──
 
 class FakeClaude:
-    """Подменяет anthropic.Anthropic: Haiku → оценка, Sonnet (beta) → B1-пост."""
+    """Подменяет anthropic.Anthropic: Haiku → оценка; Sonnet (beta) → выбор редактора или B1-пост.
+    Редактор возвращает кандидатов в ОБРАТНОМ порядке, чтобы проверить, что порядок берётся от него."""
 
     def __init__(self, *a, **kw):
         self.calls = []
@@ -207,8 +215,14 @@ class FakeClaude:
 
     def _rewrite(self, **kw):
         self.calls.append(kw["model"])
+        content = kw["messages"][0]["content"]
+        if content.startswith("Kandydaci:"):
+            self.calls.append("editor")
+            n = content.count("\n[") + 1
+            return self._resp(json.dumps({"wybrane": list(range(n, 0, -1)), "uzasadnienie": "test"}))
+        title = content.split("Tytuł: ", 1)[1].split("\n", 1)[0]
         return self._resp("```json\n" + json.dumps({
-            "tytul": "Nowe zasady_dla *cudzoziemców*", "tekst": "Akapit [1] (test).",
+            "tytul": f"B1: {title} _*", "tekst": "Akapit [1] (test).",
             "slowniczek": [{"slowo": f"s{i}", "znaczenie": "z"} for i in range(5)], "emoji": "🏛"}) + "\n```")
 
 
@@ -242,8 +256,14 @@ def test_dry_run_end_to_end(monkeypatch, tmp_path, capsys):
     bot.main()
     out = capsys.readouterr().out
 
-    assert out.count("[DRY_RUN]") == 2  # rel=9 и rel=7; rel=2 ниже порога добора — меньше минимума
-    assert "Nowe zasady_dla *cudzoziemców*" in out  # спецсимволы не ломают пост
+    # оглавление + 2 поста (rel=9 и rel=7; rel=2 ниже порога)
+    assert out.count("[DRY_RUN]") == 3
+    assert "Top 2 tygodnia" in out
+    assert "B1: Strajk w PKP: pociągi stoją _*" in out  # спецсимволы не ломают пост
+    # порядок — от редактора (обратный): PKP первым, в оглавлении и в постах
+    assert out.index("1. 🏛 B1: Strajk") < out.index("2. 🏛 B1:")
+    assert out.index("<b>1/2</b> · 🏛 <b>B1: Strajk") < out.index("<b>2/2</b>")
+    assert fake.calls.count("editor") == 1
     assert "premium" not in out
     assert fake.calls.count("claude-haiku-5-5") == 3   # 3 истории, а не 4 статьи
     db = bot.init_db(bot.DB_PATH)
@@ -369,7 +389,7 @@ def test_collect_then_publish_then_skip(monkeypatch, tmp_path, capsys):
     fake = FakeClaude()
     _run_main(monkeypatch, tmp_path, "2026-12-18T18:00:00", [], fake=fake)
     out = capsys.readouterr().out
-    assert out.count("[DRY_RUN]") == 2
+    assert out.count("[DRY_RUN]") == 3  # оглавление + 2 поста
     assert fake.calls.count("claude-haiku-5-5") == 2
     # Пятница 19:30: повторный запуск в окне выпуск не повторяет
     fake2 = FakeClaude()
@@ -398,5 +418,54 @@ def test_coverage_replaces_freshness():
 
 def test_top10_setting(monkeypatch):
     monkeypatch.setattr(bot, "POSTS_PER_DIGEST_MAX", 10)
-    primary, fallback = bot.split_candidates(_cands([9] * 12))
-    assert bot.publish_digest(primary, fallback, lambda a: True) == 10
+    c = _cands([9] * 30)
+    ready = bot.prepare_digest(c[:10], c[10:], lambda a: {"tytul": a["title"]})
+    assert len(ready) == 10
+
+
+def test_select_top_falls_back_on_bad_answer():
+    class Bad(FakeClaude):
+        def _rewrite(self, **kw):
+            return self._resp("nie wiem")
+    c = _cands([9, 8, 7, 6, 6, 6])
+    assert bot.select_top(Bad(), c, 3) == c[:3]
+
+
+def test_select_top_ignores_invalid_ids():
+    class Odd(FakeClaude):
+        def _rewrite(self, **kw):
+            return self._resp(json.dumps({"wybrane": [99, 2, 2, "x", 4]}))
+    c = _cands([9, 8, 7, 6, 6, 6])
+    assert [a["title"] for a in bot.select_top(Odd(), c, 3)] == ["t1", "t3"]
+
+
+def test_header_format():
+    from datetime import date
+    h = bot.format_header([{"tytul": "A <b>", "emoji": "🏛"}, {"tytul": "B"}], date(2026, 12, 18))
+    assert "Top 2 tygodnia" in h and "12.12–18.12.2026" in h
+    assert "1. 🏛 A &lt;b&gt;" in h and "2. 📰 B" in h
+
+
+def test_live_publish_order_and_marks(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setattr(bot.httpx, "post", lambda url, json, timeout:
+                        sent.append(json["text"]) or SimpleNamespace(json=lambda: {"ok": True}))
+    monkeypatch.setattr(bot.time, "sleep", lambda s: None)
+    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+        {"title": "Nowe zasady karty pobytu", "link": "https://onet.pl/1", "summary": BODY},
+        {"title": "Strajk w PKP: pociągi stoją", "link": "https://onet.pl/2", "summary": BODY},
+    ] if url == bot.RSS_FEEDS[0]["url"] else []))
+    fake = FakeClaude()
+    monkeypatch.setattr(bot.anthropic, "Anthropic", lambda **kw: fake)
+    monkeypatch.setattr(bot, "DB_PATH", str(tmp_path / "p.db"))
+    monkeypatch.delenv("DRY_RUN", raising=False)
+    monkeypatch.setenv("FORCE_RUN", "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_ID", "@fake")
+    bot.main()
+    assert len(sent) == 3 and sent[0].startswith("🗞 <b>Top 2 tygodnia</b>")
+    assert sent[1].startswith("<b>1/2</b>") and sent[2].startswith("<b>2/2</b>")
+    db = bot.init_db(bot.DB_PATH)
+    assert db.execute("SELECT COUNT(*) FROM published").fetchone()[0] == 2
+    assert db.execute("SELECT COUNT(*) FROM digests WHERE dry_run = 0").fetchone()[0] == 1
