@@ -1,0 +1,41 @@
+name: Polski B1 Bot
+
+on:
+  schedule:
+    # 19:00 по варшавскому времени
+    # Лето (CEST, UTC+2): 17:00 UTC
+    # Зима (CET,  UTC+1): 18:00 UTC — в зимнее время выйдет в 18:00, тоже ок
+    - cron: "0 17 * * *"
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Restore DB cache
+        uses: actions/cache@v4
+        with:
+          path: published.db
+          key: published-db-${{ github.run_number }}
+          restore-keys: |
+            published-db-
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run bot
+        env:
+          ANTHROPIC_API_KEY:     ${{ secrets.ANTHROPIC_API_KEY }}
+          TELEGRAM_BOT_TOKEN:    ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID:   ${{ secrets.TELEGRAM_CHANNEL_ID }}
+        run: python bot.py
