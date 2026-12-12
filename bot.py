@@ -1,7 +1,8 @@
 """
 Polski B1 News Bot
 ==================
-Запускается раз в день в 19:00 по варшавскому времени.
+Запускается по вторникам и пятницам в 19:00 по варшавскому времени
+(дни задаются в cron, .github/workflows/publish.yml).
 Логика: собрать свежие новости → сгруппировать в истории (одна статья на историю)
 → оценить популярность и релевантность → отсортировать → взять 3–5 лучших
 → переписать в B1 → опубликовать в Telegram (или напечатать в лог при DRY_RUN=1).
@@ -443,7 +444,7 @@ def main():
     tg_token      = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     tg_channel    = os.environ.get("TELEGRAM_CHANNEL_ID", "")
 
-    log.info(f"── Запуск Polski B1 Bot (дневной дайджест){' [DRY_RUN]' if dry_run else ''} ──")
+    log.info(f"── Запуск Polski B1 Bot (дайджест){' [DRY_RUN]' if dry_run else ''} ──")
 
     if not force_run and not in_publish_window():
         local = datetime.now(timezone.utc).astimezone(TIMEZONE)
