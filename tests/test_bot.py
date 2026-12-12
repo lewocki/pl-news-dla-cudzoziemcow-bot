@@ -469,3 +469,22 @@ def test_live_publish_order_and_marks(monkeypatch, tmp_path):
     db = bot.init_db(bot.DB_PATH)
     assert db.execute("SELECT COUNT(*) FROM published").fetchone()[0] == 2
     assert db.execute("SELECT COUNT(*) FROM digests WHERE dry_run = 0").fetchone()[0] == 1
+
+
+def test_feed_check_stats_no_claude_no_db(monkeypatch, tmp_path, capsys):
+    entries = [{"title": f"T{i}", "link": f"https://onet.pl/{i}", "summary": "x" * n}
+               for i, n in enumerate((150, 250, 450, 800))]
+    entries.append({"title": "P", "link": "https://tvn24.pl/premium/1",
+                    "content": [{"value": "<p>" + "y" * 600 + "</p>"}]})
+    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(
+        entries=entries if url == bot.RSS_FEEDS[0]["url"] else [], get=lambda k, d=None: d))
+    monkeypatch.setattr(bot.anthropic, "Anthropic", lambda **kw: pytest.fail("Claude в FEED_CHECK"))
+    monkeypatch.setattr(bot, "DB_PATH", str(tmp_path / "p.db"))
+    monkeypatch.setenv("FEED_CHECK", "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake")
+    bot.main()
+    out = capsys.readouterr().out
+    assert "записей: 5" in out and "content=1 summary=4" in out
+    assert ">=200: 4/5" in out and ">=500: 2/5" in out
+    assert "платных (по нашим признакам): 1" in out
+    assert not (tmp_path / "p.db").exists()
