@@ -1,145 +1,191 @@
 """
-popularity.py — модуль скоринга популярности новостей
-======================================================
-Три сигнала:
-  1. Cross-source  — сколько разных RSS-источников освещают ту же тему
-  2. Wykop.pl      — польский Reddit, бесплатное API v3
-  3. Google Trends — неофициальный pytrends
-
-Установка:
-  pip install pytrends thefuzz
+popularity.py — группировка историй и скоринг популярности
+==========================================================
+Сначала статьи группируются в «истории» (одна новость в разных источниках),
+затем считается популярность истории (0–10):
+  1. Cross-source  — сколько разных источников освещают историю (0–3)
+  2. Wykop.pl      — только если заданы WYKOP_KEY и WYKOP_SECRET (0–3)
+  3. Google Trends — неофициальный pytrends, по умолчанию выключен (0–3)
+  4. Свежесть      — опубликовано менее 2 часов назад (0–1)
 
 Использование в bot.py:
-  from popularity import score_article
-  article["score"] = score_article(article, all_articles)
-  # Публикуем только с score >= 5
+  from popularity import group_stories, pick_representative, score_story
+  for story in group_stories(articles):
+      rep = pick_representative(story)
+      pop = score_story(rep, story)
 """
 
-import time
+import calendar
 import logging
+import os
 import re
+import time
 from typing import Optional
 
 log = logging.getLogger("b1bot.popularity")
 
 # ─────────────────────────────────────────────
-# 1. Cross-source scoring
-#    Если одна и та же история появляется в 2+ источниках — она важная.
-#    Сравниваем ключевые слова заголовков (без стоп-слов).
+# Ключевые слова заголовка
 # ─────────────────────────────────────────────
 
 PL_STOPWORDS = {
     "w", "i", "z", "na", "do", "o", "się", "że", "to", "po",
     "nie", "jak", "jest", "są", "przez", "za", "już", "ale",
     "dla", "jego", "jej", "ich", "co", "czy", "który", "która",
-    "przy", "oraz", "ten", "ta", "te", "tego", "tej", "we", "ze"
+    "przy", "oraz", "ten", "ta", "te", "tego", "tej", "we", "ze",
+    # частые слова, которые не говорят о теме и дают ложные совпадения
+    "będzie", "może", "został", "została", "zostało", "było", "była",
+    "tylko", "roku", "dziś", "ponad", "jeszcze", "wszystko", "mamy",
+    "polska", "polski", "polsce", "polskie", "polskich", "nowy", "nowe",
+    "nowa", "teraz", "wideo", "relacja", "nasz", "nasza",
 }
 
+STEM_LEN = 5  # грубый «стемминг»: podatek/podatku/podatki → "podat"
+
+
 def _keywords(title: str) -> set[str]:
-    """Извлекает ключевые слова из заголовка."""
-    words = re.findall(r'\b\w{4,}\b', title.lower())
-    return {w for w in words if w not in PL_STOPWORDS}
+    """Значимые слова заголовка, обрезанные до STEM_LEN (польская флексия)."""
+    words = re.findall(r"\b\w{4,}\b", title.lower())
+    return {w[:STEM_LEN] for w in words if w not in PL_STOPWORDS}
 
 
-def cross_source_score(article: dict, all_articles: list[dict]) -> int:
-    """
-    Считает, сколько других источников освещают похожую тему.
-    Возвращает 0-3.
-    """
-    my_kw = _keywords(article["title"])
-    if not my_kw:
-        return 0
+# ─────────────────────────────────────────────
+# 1. Группировка историй
+#    Минимум 2 общих значимых основы с ПЕРВОЙ статьёй истории = та же история.
+#    Сравнение только с первой статьёй, а не с любой, чтобы не склеивать
+#    цепочкой A~B~C разные новости в одну.
+# ─────────────────────────────────────────────
 
-    matching_sources = set()
-    for other in all_articles:
-        if other["url"] == article["url"]:
-            continue
-        if other["source"] == article["source"]:
-            continue
-        other_kw = _keywords(other["title"])
-        overlap = len(my_kw & other_kw)
-        # Минимум 2 общих значимых слова = та же история
-        if overlap >= 2:
-            matching_sources.add(other["source"])
+MIN_SHARED_KEYWORDS = 2
 
-    count = len(matching_sources)
-    if count >= 3:
-        return 3
-    return count  # 0, 1, 2 или 3
+
+def group_stories(articles: list[dict]) -> list[list[dict]]:
+    stories: list[list[tuple[dict, set[str]]]] = []
+    for article in articles:
+        kw = _keywords(article["title"])
+        target = None
+        if len(kw) >= MIN_SHARED_KEYWORDS:
+            for story in stories:
+                if len(kw & story[0][1]) >= MIN_SHARED_KEYWORDS:
+                    target = story
+                    break
+        if target is None:
+            stories.append([(article, kw)])
+        else:
+            target.append((article, kw))
+    return [[a for a, _ in story] for story in stories]
+
+
+def _pub_ts(article: dict) -> float:
+    published = article.get("published_parsed")
+    if not published:
+        return 0.0
+    try:
+        return float(calendar.timegm(published))
+    except Exception:
+        return 0.0
+
+
+def pick_representative(story: list[dict]) -> dict:
+    """Одна статья на историю: самый длинный текст (больше фактов), затем самая свежая."""
+    return max(story, key=lambda a: (len(a.get("body", "")), _pub_ts(a)))
+
+
+def cross_source_score(story: list[dict]) -> int:
+    """Сколько ДРУГИХ источников освещают историю. 0–3."""
+    return min(3, len({a["source"] for a in story}) - 1)
+
 
 # ─────────────────────────────────────────────
 # 2. Wykop.pl API v3
-#    Wykop — польский аналог Reddit.
-#    Проверяем, есть ли ссылка на статью в топе хотов (горячих ссылок).
-#    Документация: https://www.wykop.pl/dla-programistow/apiv3
+#    API v3 требует ключ приложения: POST /auth {key, secret} → токен.
+#    Без WYKOP_KEY / WYKOP_SECRET сигнал выключен (0 баллов, без запросов).
+#    ВНИМАНИЕ: эндпоинты и поля ответа не проверены на живом API.
+#    Документация: https://doc.wykop.pl/
 # ─────────────────────────────────────────────
+
+WYKOP_API = "https://wykop.pl/api/v3"
+WYKOP_CACHE_TTL = 30 * 60  # 30 минут
 
 _wykop_hot_cache: Optional[list] = None
 _wykop_cache_ts: float = 0
-WYKOP_CACHE_TTL = 30 * 60  # 30 минут
+_wykop_disabled_logged = False
+
+
+def wykop_enabled() -> bool:
+    return bool(os.environ.get("WYKOP_KEY") and os.environ.get("WYKOP_SECRET"))
 
 
 def _get_wykop_hot() -> list[dict]:
-    """Возвращает список горячих ссылок с Wykop (кешируется 30 мин)."""
+    """Горячие ссылки Wykop (кешируется 30 мин). Пустой список при любой ошибке."""
     global _wykop_hot_cache, _wykop_cache_ts
 
     now = time.time()
-    if _wykop_hot_cache and (now - _wykop_cache_ts) < WYKOP_CACHE_TTL:
+    if _wykop_hot_cache is not None and (now - _wykop_cache_ts) < WYKOP_CACHE_TTL:
         return _wykop_hot_cache
 
+    items: list[dict] = []
     try:
         import httpx
-        # Публичный эндпоинт, без авторизации
-        resp = httpx.get(
-            "https://wykop.pl/api/v3/links/hot",
-            params={"type": "hour", "limit": 50},
-            headers={"Accept": "application/json"},
+        auth = httpx.post(
+            f"{WYKOP_API}/auth",
+            json={"data": {"key": os.environ["WYKOP_KEY"],
+                           "secret": os.environ["WYKOP_SECRET"]}},
             timeout=10,
         )
-        data = resp.json()
-        items = data.get("data", [])
-        _wykop_hot_cache = items
-        _wykop_cache_ts = now
+        auth.raise_for_status()
+        token = auth.json()["data"]["token"]
+        resp = httpx.get(
+            f"{WYKOP_API}/hits/links",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        items = resp.json().get("data", []) or []
         log.info(f"[Wykop] Загружено {len(items)} горячих ссылок")
-        return items
     except Exception as e:
-        log.warning(f"[Wykop] Ошибка: {e}")
-        return []
+        log.warning(f"[Wykop] Ошибка, сигнал пропущен: {e}")
+
+    # Кешируем и пустой результат, чтобы не повторять неудачный запрос на каждую статью
+    _wykop_hot_cache = items
+    _wykop_cache_ts = now
+    return items
 
 
-def wykop_score(article: dict) -> int:
-    """
-    Проверяет, есть ли URL статьи на Wykop.
-    Возвращает 0, 1 или 3.
-    """
+def _norm_url(url: str) -> str:
+    url = re.sub(r"^https?://(www\.)?", "", url.strip().lower())
+    return url.split("?")[0].split("#")[0].rstrip("/")
+
+
+def wykop_score(story: list[dict]) -> int:
+    """3 — ссылка из истории в хотах с >50 голосами, 1 — найдена/похожий заголовок, 0 — нет."""
+    global _wykop_disabled_logged
+    if not wykop_enabled():
+        if not _wykop_disabled_logged:
+            log.info("[Wykop] WYKOP_KEY/WYKOP_SECRET не заданы — сигнал выключен")
+            _wykop_disabled_logged = True
+        return 0
+
     hot = _get_wykop_hot()
     if not hot:
         return 0
 
-    article_url = article["url"].rstrip("/")
-
-    # Точное совпадение по URL
+    story_urls = {_norm_url(a["url"]) for a in story}
     for item in hot:
-        source_url = (item.get("source_url") or "").rstrip("/")
-        if source_url and source_url in article_url:
-            votes = item.get("votes", {}).get("count", 0)
-            log.info(f"[Wykop] Найдено: '{article['title'][:40]}' ({votes} голосов)")
+        source_url = item.get("source", {}).get("url") or item.get("source_url") or ""
+        if source_url and _norm_url(source_url) in story_urls:
+            votes = (item.get("votes") or {}).get("up", 0) or 0
             return 3 if votes > 50 else 1
 
-    # Мягкое совпадение по ключевым словам заголовка
-    my_kw = _keywords(article["title"])
+    story_kw = set().union(*(_keywords(a["title"]) for a in story))
     for item in hot:
-        item_title = item.get("title", "")
-        item_kw = _keywords(item_title)
-        if len(my_kw & item_kw) >= 3:
+        if len(story_kw & _keywords(item.get("title", ""))) >= 3:
             return 1
-
     return 0
 
+
 # ─────────────────────────────────────────────
-# 3. Google Trends (pytrends)
-#    Проверяем, растёт ли интерес к теме в Польше прямо сейчас.
-#    ВНИМАНИЕ: неофициальный API, иногда блокирует — используем с осторожностью.
+# 3. Google Trends (pytrends) — по умолчанию выключен
 # ─────────────────────────────────────────────
 
 _trends_cache: dict[str, tuple[int, float]] = {}
@@ -147,19 +193,14 @@ TRENDS_CACHE_TTL = 60 * 60  # 1 час
 
 
 def _extract_query(title: str) -> str:
-    """Берёт 2-3 ключевых слова из заголовка для запроса в Trends."""
-    kw = list(_keywords(title))
-    # Берём самые длинные слова — они более специфичны
+    kw = re.findall(r"\b\w{4,}\b", title.lower())
+    kw = [w for w in kw if w not in PL_STOPWORDS]
     kw.sort(key=len, reverse=True)
     return " ".join(kw[:3])
 
 
 def trends_score(article: dict) -> int:
-    """
-    Проверяет Google Trends для ключевых слов статьи (Польша, последние 4 часа).
-    Возвращает 0, 1 или 3.
-    Возвращает 0 при любой ошибке — не блокирует пайплайн.
-    """
+    """Google Trends (Польша, 4 часа). 0, 1 или 3; 0 при любой ошибке."""
     query = _extract_query(article["title"])
     if not query:
         return 0
@@ -174,96 +215,60 @@ def trends_score(article: dict) -> int:
         from pytrends.request import TrendReq
 
         pytrends = TrendReq(hl="pl-PL", tz=120, timeout=(5, 15))
-        pytrends.build_payload(
-            kw_list=[query],
-            geo="PL",
-            timeframe="now 4-H",  # последние 4 часа
-        )
+        pytrends.build_payload(kw_list=[query], geo="PL", timeframe="now 4-H")
         df = pytrends.interest_over_time()
 
         if df.empty:
             result = 0
         else:
             max_val = int(df[query].max())
-            log.info(f"[Trends] '{query}' → {max_val}")
-            if max_val >= 70:
-                result = 3
-            elif max_val >= 40:
-                result = 1
-            else:
-                result = 0
+            result = 3 if max_val >= 70 else (1 if max_val >= 40 else 0)
 
         _trends_cache[query] = (result, now)
-        time.sleep(1.5)  # уважаем rate limit Google
+        time.sleep(1.5)
         return result
-
     except Exception as e:
         log.warning(f"[Trends] Ошибка для '{query}': {e}")
         _trends_cache[query] = (0, now)
         return 0
 
+
 # ─────────────────────────────────────────────
-# Бонус: свежесть
+# 4. Свежесть
 # ─────────────────────────────────────────────
 
 def freshness_score(article: dict) -> int:
-    """
-    +1 балл если статья опубликована менее 2 часов назад.
-    Использует поле published_parsed из feedparser (если есть).
-    """
-    import calendar
-    published = article.get("published_parsed")
-    if not published:
+    pub_ts = _pub_ts(article)
+    if not pub_ts:
         return 0
-    try:
-        pub_ts = calendar.timegm(published)
-        age_hours = (time.time() - pub_ts) / 3600
-        return 1 if age_hours < 2 else 0
-    except Exception:
-        return 0
+    return 1 if (time.time() - pub_ts) / 3600 < 2 else 0
+
 
 # ─────────────────────────────────────────────
-# Главная функция: итоговый скор
+# Итоговый скор истории
 # ─────────────────────────────────────────────
 
-def score_article(
-    article: dict,
-    all_articles: list[dict],
+def score_story(
+    representative: dict,
+    story: list[dict],
     use_wykop: bool = True,
-    use_trends: bool = True,
+    use_trends: bool = False,
 ) -> dict:
-    """
-    Считает итоговый score статьи (0–10).
-
-    Возвращает dict:
-      {
-        "total": 7,
-        "cross_source": 2,
-        "wykop": 3,
-        "trends": 1,
-        "freshness": 1,
-      }
-
-    Рекомендуемый порог для публикации: total >= 4
-    """
-    s_cross   = cross_source_score(article, all_articles)
-    s_wykop   = wykop_score(article) if use_wykop else 0
-    s_trends  = trends_score(article) if use_trends else 0
-    s_fresh   = freshness_score(article)
+    """Популярность истории 0–10. Свежесть — по самой свежей статье истории."""
+    s_cross  = cross_source_score(story)
+    s_wykop  = wykop_score(story) if use_wykop else 0
+    s_trends = trends_score(representative) if use_trends else 0
+    s_fresh  = max(freshness_score(a) for a in story)
 
     total = s_cross + s_wykop + s_trends + s_fresh
-
-    result = {
+    log.info(
+        f"Pop {total}/10 | cross={s_cross} wykop={s_wykop} trends={s_trends} "
+        f"fresh={s_fresh} | {len(story)} шт. | {representative['title'][:50]}"
+    )
+    return {
         "total":        total,
         "cross_source": s_cross,
         "wykop":        s_wykop,
         "trends":       s_trends,
         "freshness":    s_fresh,
     }
-
-    log.info(
-        f"Score {total}/10 | "
-        f"cross={s_cross} wykop={s_wykop} trends={s_trends} fresh={s_fresh} | "
-        f"{article['title'][:50]}"
-    )
-    return result

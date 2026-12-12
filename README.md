@@ -1,74 +1,101 @@
 # Polski B1 News Bot 🇵🇱
 
-Автоматически берёт польские новости → переписывает их на уровень B1 → публикует в Telegram-канал.
+Раз в день в 19:00 по Варшаве берёт польские новости, выбирает 3–5 полезных для IT-экспата историй на **разные темы**, переписывает их на уровень B1 и публикует в Telegram-канал.
+
+> Статус: к боевому запуску не готов. Сначала прогоните бота в режиме `DRY_RUN` (см. ниже) и проверьте посты с носителем языка. Открытые вопросы — в `CLAUDE.md`.
+
+## Как это работает
+
+1. **RSS**: Onet, TVN24, RMF24, Polsat News. Платные материалы (Onet Premium, TVN24+) отбрасываются. PAP и Wyborcza не используются (платные сервисы).
+2. **Дедупликация** по базе `published.db`.
+3. **Группировка историй**: статьи об одном событии из разных источников склеиваются, от истории берётся одна статья (с самым длинным текстом).
+4. **Популярность** (0–10): число источников, свежесть, Wykop (если есть ключ), Google Trends (выключен).
+5. **Релевантность** (1–10) через Claude Haiku 5.5 (`claude-haiku-5-5`).
+6. **Отбор**: `total = релевантность × 2 + популярность`. До 5 историй с релевантностью ≥ 6; если таких меньше 3, добираются истории с релевантностью 4–5. Ниже 4 не публикуется ничего, даже если постов получится меньше трёх.
+7. **Переписывание в B1** через Claude Sonnet 5.5 (`claude-sonnet-5-5`). Если модель отказывается, запрос повторяется на резервной модели (`fallbacks="default"`).
+8. **Telegram**: `parse_mode=HTML`, весь текст экранируется, превью ссылки отключено.
 
 ## Быстрый старт
 
-### 1. Создай Telegram-бота
-1. Открой [@BotFather](https://t.me/botfather) → `/newbot`
-2. Сохрани `TELEGRAM_BOT_TOKEN`
-3. Добавь бота как **администратора** в свой канал
-4. Узнай `TELEGRAM_CHANNEL_ID`: напиши в канал любое сообщение, потом открой  
-   `https://api.telegram.org/bot<TOKEN>/getUpdates` и найди `"chat":{"id":...}`  
-   (для публичных каналов можно использовать `@username`)
+### 1. Telegram-бот
+1. [@BotFather](https://t.me/botfather) → `/newbot`, сохраните `TELEGRAM_BOT_TOKEN`.
+2. Добавьте бота **администратором** канала.
+3. `TELEGRAM_CHANNEL_ID`: для публичного канала — `@username`; для приватного напишите в канал сообщение и найдите `"chat":{"id":...}` в `https://api.telegram.org/bot<TOKEN>/getUpdates`.
 
-### 2. Получи Anthropic API Key
-[console.anthropic.com](https://console.anthropic.com) → API Keys → Create Key
+### 2. Anthropic API Key
+[console.anthropic.com](https://console.anthropic.com) → API Keys → Create Key. Пополните баланс и поставьте месячный лимит. Ожидаемая стоимость **≈ $4–5 в месяц** (оценка из брифа; уточните по реальным счетам за первые дни).
 
-### 3. Настрой GitHub Actions (бесплатно)
-```
-GitHub repo → Settings → Secrets → Actions → New secret
-```
-Добавь три секрета:
-- `ANTHROPIC_API_KEY`
-- `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_CHANNEL_ID`
+### 3. GitHub Actions
+`Settings → Secrets and variables → Actions`:
 
-### 4. Запусти
-Запушь код → GitHub Actions автоматически запустится по расписанию.  
-Для ручного теста: `Actions → Polski B1 Bot → Run workflow`
+| Тип | Имя | Обязательно |
+|---|---|---|
+| Secret | `ANTHROPIC_API_KEY` | да (без него — только проверка лент) |
+| Secret | `TELEGRAM_BOT_TOKEN` | для боевого режима |
+| Secret | `TELEGRAM_CHANNEL_ID` | для боевого режима |
+| Secret | `WYKOP_KEY`, `WYKOP_SECRET` | нет, включают сигнал Wykop |
+| Variable | `PUBLISH_ENABLED` = `true` | **только когда готовы к боевой публикации** |
 
-## Локальный запуск (для теста)
+Пока `PUBLISH_ENABLED` не равен `true`, все запуски идут в режиме `DRY_RUN`: посты только печатаются в лог.
+
+### 4. Запуск
+- Ручной тест: `Actions → Polski B1 Bot → Run workflow`. По умолчанию галочка `dry_run` включена, проверка времени пропускается.
+- По расписанию бот запустится сам.
+
+## Режимы
+
+| Переменная | Что делает |
+|---|---|
+| `DRY_RUN=1` | Посты печатаются в лог, в Telegram ничего не отправляется, база не меняется. Токены Telegram не нужны. |
+| `DRY_RUN=1` без `ANTHROPIC_API_KEY` | Только список историй по популярности: проверка, что RSS-ленты работают и в них есть текст. API не вызывается и денег не тратит. |
+| `FORCE_RUN=1` | Не проверять, что в Варшаве 19 часов, и что дайджест сегодня уже был. |
+
+## Локальный запуск
+
 ```bash
 pip install -r requirements.txt
 
-export ANTHROPIC_API_KEY="sk-ant-..."
-export TELEGRAM_BOT_TOKEN="123456:ABC..."
-export TELEGRAM_CHANNEL_ID="@twoj_kanal"
+# Проверка лент без ключей и без затрат
+DRY_RUN=1 FORCE_RUN=1 python bot.py
 
-python bot.py
+# Полный пробный прогон: Claude вызывается, в Telegram ничего не уходит
+export ANTHROPIC_API_KEY="..."
+DRY_RUN=1 FORCE_RUN=1 python bot.py
 ```
 
-## Настройка в bot.py
-
-| Параметр | По умолчанию | Описание |
-|---|---|---|
-| `RSS_FEEDS` | 4 источника | Добавь/убери RSS-фиды |
-| `MAX_ARTICLES_PER_RUN` | 3 | Постов за один запуск |
-| `DELAY_BETWEEN_POSTS` | 30 сек | Пауза между постами |
-| `MIN_TEXT_LENGTH` | 200 символов | Минимум текста в статье |
-| `SKIP_KEYWORDS` | реклама, конкурсы | Пропускать заголовки с этими словами |
+Тесты (без сети и ключей): `pip install pytest && python -m pytest tests`.
 
 ## Расписание
 
-В `.github/workflows/publish.yml`:
-```yaml
-- cron: "0 6 * * *"    # 08:00 Warsaw (UTC+2)
-- cron: "0 16 * * *"   # 18:00 Warsaw
-```
+В `.github/workflows/publish.yml` две записи cron: `0 17 * * *` (лето, CEST) и `0 18 * * *` (зима, CET). Бот сам проверяет, что в Варшаве сейчас 19:00–20:59 (GitHub может запускать cron с опозданием), и не публикует второй дайджест за день, если первый уже вышел. Два запуска не работают одновременно (`concurrency`).
+
+## Настройки в `bot.py`
+
+| Параметр | По умолчанию | Описание |
+|---|---|---|
+| `RSS_FEEDS` | 4 источника | RSS-ленты |
+| `POSTS_PER_DAY_MIN` / `MAX` | 3 / 5 | Сколько постов в день |
+| `MIN_RELEVANCE_SCORE` | 6 | Основной порог релевантности |
+| `MIN_RELEVANCE_FALLBACK` | 4 | Порог для добора до минимума |
+| `PUBLISH_HOUR` | 19 | Час публикации по Варшаве |
+| `DELAY_BETWEEN_POSTS` | 20 сек | Пауза между постами |
+| `MIN_TEXT_LENGTH` | 200 символов | Минимум текста в RSS-записи |
+| `PREMIUM_*_MARKERS` | см. код | Признаки платных материалов (не проверены на живых лентах) |
+| `B1_MODEL` / `RELEVANCE_MODEL` | `claude-sonnet-5-5` / `claude-haiku-5-5` | Модели Claude |
 
 ## Структура поста
 
 ```
-🏛 *Nowy premier ogłosił zmiany w rządzie*
+🏛 Nowe zasady dla cudzoziemców (жирным)
 
-Wczoraj premier Polski ogłosił ważne zmiany...
+Od stycznia urząd wojewódzki ...
 
-📖 *Słowniczek:*
-• *ogłosił* — powiedział publicznie, poinformował
-• *zmiany* — coś jest inne niż wcześniej
+📖 Słowniczek:
+• wniosek — dokument, w którym o coś prosisz
+• ... (ровно 5 слов)
 
-🔗 Źródło: [PAP](https://pap.pl/...)
+🔗 Przeczytaj oryginał — RMF24 (ссылка)
+✍️ Autor: Jan Kowalski
 
 #polskiB1 #nauka_polskiego
 ```

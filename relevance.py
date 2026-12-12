@@ -4,7 +4,8 @@ relevance.py — оценка полезности новости для IT-эк
 Использует Claude API для оценки релевантности от 1 до 10.
 Это дешевле и умнее keyword-фильтров: Claude понимает контекст.
 
-Стоимость: ~$0.001 за статью (claude-haiku, только заголовок + 200 символов)
+Модель: Claude Haiku 5.5 (самая дешёвая, задача простая). Оценивается только
+заголовок + начало текста, одна статья на историю.
 
 Использование в bot.py:
   from relevance import relevance_score
@@ -15,6 +16,8 @@ relevance.py — оценка полезности новости для IT-эк
 
 import logging
 import json
+
+RELEVANCE_MODEL = "claude-haiku-5-5"
 
 log = logging.getLogger("b1bot.relevance")
 
@@ -55,7 +58,7 @@ Zdrowie i bezpieczeństwo:
 - Epidemie, zagrożenia zdrowotne
 
 Wiadomości z Białorusi i Ukrainy:
-- Ważne события polityczne wpływające na diasporę
+- Ważne wydarzenia polityczne wpływające na diasporę
 - Zmiany w możliwości przekazów pieniężnych do Białorusi/Ukrainy
 - Zmiany w dokumentach podróży, wizy
 
@@ -90,12 +93,17 @@ def relevance_score(client, article: dict) -> dict:
 
     try:
         response = client.messages.create(
-            model="claude-haiku-4-5-20251001",  # самая дешёвая модель, задача простая
-            max_tokens=100,
+            model=RELEVANCE_MODEL,
+            max_tokens=300,
+            # Классификация: размышления не нужны (на Haiku 5.5 они включены по умолчанию)
+            thinking={"type": "disabled"},
             system=RELEVANCE_SYSTEM,
             messages=[{"role": "user", "content": prompt}],
         )
-        raw = response.content[0].text.strip()
+        if response.stop_reason == "refusal":
+            log.warning(f"[Relevance] Модель отказалась оценивать: {article['title'][:50]}")
+            return {"score": 5, "reason": "отказ модели"}
+        raw = "".join(b.text for b in response.content if b.type == "text").strip()
         raw = raw.replace("```json", "").replace("```", "").strip()
         data = json.loads(raw)
 

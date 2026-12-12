@@ -1,0 +1,269 @@
+"""Тесты без сети и без ключей: Claude, RSS и Telegram подменяются."""
+
+import html
+import json
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import bot          # noqa: E402
+import popularity   # noqa: E402
+
+BODY = "Treść artykułu. " * 20  # > MIN_TEXT_LENGTH
+
+
+def art(title, source, url=None, body=BODY):
+    return {"title": title, "source": source, "url": url or f"https://{source}.pl/{abs(hash(title + source))}",
+            "body": body, "author": "", "published_parsed": None}
+
+
+# ── п.1: одна история из разных источников = один кандидат ──
+
+def test_same_story_grouped_and_distinct_topics_kept():
+    articles = [
+        art("Nowe zasady karty pobytu dla cudzoziemców od stycznia", "Onet"),
+        art("Karta pobytu: nowe zasady dla cudzoziemców", "TVN24"),
+        art("Rząd zmienia zasady karty pobytu cudzoziemców", "RMF24", body=BODY * 2),
+        art("Strajk w PKP Intercity. Pociągi stoją w całym kraju", "Onet"),
+        art("Kurs złotego rośnie, euro tanieje", "Polsat News"),
+    ]
+    stories = popularity.group_stories(articles)
+    assert len(stories) == 3
+    sizes = sorted(len(s) for s in stories)
+    assert sizes == [1, 1, 3]
+    big = max(stories, key=len)
+    assert popularity.cross_source_score(big) == 2
+    assert popularity.pick_representative(big)["source"] == "RMF24"  # самый длинный текст
+
+
+def test_polish_inflection_matches():
+    a = art("Podatek od mieszkań wzrośnie w Warszawie", "Onet")
+    b = art("Podatku od mieszkań nie będzie? Warszawa protestuje", "TVN24")
+    assert len(popularity.group_stories([a, b])) == 1
+
+
+def test_no_chaining_into_one_blob():
+    # A~B (2 общих основы), B~C (2 общих), но A и C — разные темы и не должны слиться через B
+    a = art("Ceny prądu rosną od lipca", "Onet")
+    b = art("Ceny prądu i gazu w lipcu, rachunki gazowe", "TVN24")
+    c = art("Rachunki gazowe: dostawca gazu zmienia umowy", "RMF24")
+    stories = popularity.group_stories([a, b, c])
+    assert not any(a in s and c in s for s in stories)
+
+
+# ── п.2: HTML-экранирование ──
+
+def test_format_post_escapes_html_and_markdown_chars():
+    b1 = {"tytul": "Zmiany w <ZUS> & NFZ_*[test]", "tekst": "Tekst z _podkreśleniem_ i *gwiazdką* (nawias) [x]",
+          "slowniczek": [{"slowo": "a<b", "znaczenie": "x & y"}] * 5 + [{"slowo": "szósty", "znaczenie": "nie"}],
+          "emoji": "🏛"}
+    url = 'https://example.pl/a_b(c)?x=1&y="2"'
+    post = bot.format_post(b1, "Onet", url, pop_score=8, author="Jan <Kowalski>")
+    assert "<ZUS>" not in post and "&lt;ZUS&gt;" in post
+    assert 'href="https://example.pl/a_b(c)?x=1&amp;y=&quot;2&quot;"' in post
+    assert post.count("• <b>") == 5 and "szósty" not in post
+    assert "#nauka_polskiego" in post and "\\_" not in post
+    # Только разрешённые Telegram теги
+    tags = set(re.findall(r"</?([a-z]+)", post))
+    assert tags <= {"b", "a"}
+    # Текст восстанавливается без потерь
+    assert html.unescape(post).count("_podkreśleniem_") == 1
+
+
+def test_format_post_survives_bad_slowniczek():
+    post = bot.format_post({"tytul": "T", "tekst": "X", "slowniczek": [{"slowo": "a"}, "zle", None]}, "Onet", "https://x.pl")
+    assert "Słowniczek" not in post
+
+
+def test_send_uses_html_and_no_preview(monkeypatch):
+    sent = {}
+
+    def fake_post(url, json, timeout):
+        sent.update(json)
+        return SimpleNamespace(json=lambda: {"ok": True})
+
+    monkeypatch.setattr(bot.httpx, "post", fake_post)
+    assert bot.send_to_telegram("TOKEN", "@chan", "<b>x</b>")
+    assert sent["parse_mode"] == "HTML"
+    assert sent["link_preview_options"] == {"is_disabled": True}
+
+
+# ── п.3: время по Варшаве ──
+
+@pytest.mark.parametrize("utc, expected", [
+    ("2026-07-01T17:00:00", True),   # лето: 17 UTC = 19 Варшава
+    ("2026-07-01T18:05:00", True),   # лето, опоздавший cron: 20:05
+    ("2026-12-12T17:00:00", False),  # зима: 17 UTC = 18 Варшава
+    ("2026-12-12T18:00:00", True),   # зима: 18 UTC = 19 Варшава
+    ("2026-12-12T20:00:00", False),  # 21:00 — поздно
+])
+def test_publish_window(utc, expected):
+    now = datetime.fromisoformat(utc).replace(tzinfo=timezone.utc)
+    assert bot.in_publish_window(now) is expected
+
+
+def test_digest_guard(tmp_path):
+    db = bot.init_db(str(tmp_path / "p.db"))
+    assert not bot.digest_done(db, "2026-12-12")
+    bot.mark_digest_done(db, "2026-12-12")
+    assert bot.digest_done(db, "2026-12-12")
+
+
+# ── п.4: минимум 3 поста ──
+
+def _cands(rels):
+    return [{"_rel": r, "_total_score": r * 2, "title": f"t{i}"} for i, r in enumerate(rels)]
+
+
+def test_minimum_filled_from_fallback():
+    ranked = _cands([9, 7, 5, 5, 4, 3, 2])
+    primary, fallback = bot.split_candidates(ranked)
+    published = []
+    n = bot.publish_digest(primary, fallback, lambda a: published.append(a) or True)
+    assert n == 3 and [a["_rel"] for a in published] == [9, 7, 5]
+
+
+def test_maximum_and_failed_rewrite_replaced():
+    ranked = _cands([10, 9, 9, 8, 8, 7, 7, 6])
+    primary, fallback = bot.split_candidates(ranked)
+    published = []
+    n = bot.publish_digest(primary, fallback,
+                           lambda a: a["title"] != "t1" and (published.append(a) or True))
+    assert n == 5 and "t1" not in [a["title"] for a in published]
+
+
+def test_never_below_fallback_threshold():
+    primary, fallback = bot.split_candidates(_cands([3, 2, 1]))
+    assert bot.publish_digest(primary, fallback, lambda a: True) == 0
+
+
+# ── п.5: платные материалы ──
+
+@pytest.mark.parametrize("url, title, tags, expected", [
+    ("https://tvn24.pl/premium/cos-ra123", "Tytuł", [], True),
+    ("https://www.onet.pl/premium/x", "Tytuł", [], True),
+    ("https://tvn24.pl/polska/x", "Raport TVN24+: kto zyska", [], True),
+    ("https://wiadomosci.onet.pl/kraj/x", "Tytuł", [{"term": "Onet Premium"}], True),
+    ("https://www.rmf24.pl/fakty/x", "Zwykła wiadomość", [{"term": "Polska"}], False),
+])
+def test_premium_filter(url, title, tags, expected):
+    assert bot.is_premium({"tags": tags}, url, title) is expected
+
+
+def test_wyborcza_removed():
+    assert not any("wyborcza" in f["url"] for f in bot.RSS_FEEDS)
+
+
+# ── п.9: Wykop без ключа не делает запросов ──
+
+def test_wykop_disabled_without_key(monkeypatch):
+    monkeypatch.delenv("WYKOP_KEY", raising=False)
+    monkeypatch.delenv("WYKOP_SECRET", raising=False)
+    monkeypatch.setattr(popularity, "_get_wykop_hot", lambda: pytest.fail("не должно быть запроса"))
+    assert popularity.wykop_score([art("x y z", "Onet")]) == 0
+
+
+def test_wykop_url_match_is_exact(monkeypatch):
+    monkeypatch.setenv("WYKOP_KEY", "k")
+    monkeypatch.setenv("WYKOP_SECRET", "s")
+    hot = [{"title": "inne", "source": {"url": "https://www.onet.pl"}, "votes": {"up": 100}},
+           {"title": "inne", "source": {"url": "https://tvn24.pl/a/b?utm=1"}, "votes": {"up": 100}}]
+    monkeypatch.setattr(popularity, "_get_wykop_hot", lambda: hot)
+    assert popularity.wykop_score([art("x", "Onet", url="https://www.onet.pl/kraj/1")]) == 0
+    assert popularity.wykop_score([art("x", "TVN24", url="https://tvn24.pl/a/b")]) == 3
+
+
+# ── DRY_RUN: полный прогон без отправки ──
+
+class FakeClaude:
+    """Подменяет anthropic.Anthropic: Haiku → оценка, Sonnet (beta) → B1-пост."""
+
+    def __init__(self, *a, **kw):
+        self.calls = []
+        self.messages = SimpleNamespace(create=self._relevance)
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._rewrite))
+
+    @staticmethod
+    def _resp(text):
+        return SimpleNamespace(stop_reason="end_turn",
+                               content=[SimpleNamespace(type="thinking", thinking=""),
+                                        SimpleNamespace(type="text", text=text)])
+
+    def _relevance(self, **kw):
+        self.calls.append(kw["model"])
+        title = kw["messages"][0]["content"]
+        score = 9 if "pobytu" in title else (7 if "PKP" in title else 2)
+        return self._resp(json.dumps({"score": score, "reason": "test"}))
+
+    def _rewrite(self, **kw):
+        self.calls.append(kw["model"])
+        return self._resp("```json\n" + json.dumps({
+            "tytul": "Nowe zasady_dla *cudzoziemców*", "tekst": "Akapit [1] (test).",
+            "slowniczek": [{"slowo": f"s{i}", "znaczenie": "z"} for i in range(5)], "emoji": "🏛"}) + "\n```")
+
+
+def test_dry_run_end_to_end(monkeypatch, tmp_path, capsys):
+    entries = {
+        "Onet":  [("Nowe zasady karty pobytu dla cudzoziemców", "https://onet.pl/1"),
+                  ("Strajk w PKP: pociągi stoją", "https://onet.pl/2"),
+                  ("Plotki o celebrytach z wakacji", "https://onet.pl/3")],
+        "TVN24": [("Karta pobytu: nowe zasady dla cudzoziemców", "https://tvn24.pl/1"),
+                  ("Raport TVN24+: tajemnice", "https://tvn24.pl/premium/2")],
+    }
+
+    def fake_parse(url):
+        name = next(f["name"] for f in bot.RSS_FEEDS if f["url"] == url)
+        return SimpleNamespace(entries=[
+            {"title": t, "link": l, "summary": BODY, "published_parsed": time.gmtime()}
+            for t, l in entries.get(name, [])])
+
+    fake = FakeClaude()
+    monkeypatch.setattr(bot.feedparser, "parse", fake_parse)
+    monkeypatch.setattr(bot.anthropic, "Anthropic", lambda **kw: fake)
+    monkeypatch.setattr(bot.httpx, "post", lambda *a, **k: pytest.fail("Telegram в DRY_RUN"))
+    monkeypatch.setattr(bot.time, "sleep", lambda s: None)
+    monkeypatch.setattr(bot, "DB_PATH", str(tmp_path / "p.db"))
+    monkeypatch.setenv("DRY_RUN", "1")
+    monkeypatch.setenv("FORCE_RUN", "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-key-for-tests")
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("WYKOP_KEY", raising=False)
+
+    bot.main()
+    out = capsys.readouterr().out
+
+    assert out.count("[DRY_RUN]") == 2  # rel=9 и rel=7; rel=2 ниже порога добора — меньше минимума
+    assert "Nowe zasady_dla *cudzoziemców*" in out  # спецсимволы не ломают пост
+    assert "premium" not in out
+    assert fake.calls.count("claude-haiku-5-5") == 3   # 3 истории, а не 4 статьи
+    db = bot.init_db(bot.DB_PATH)
+    assert db.execute("SELECT COUNT(*) FROM published").fetchone()[0] == 0
+    assert not db.execute("SELECT COUNT(*) FROM digests").fetchone()[0]
+
+
+def test_dry_run_without_key_lists_stories(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+        {"title": "Kurs złotego rośnie", "link": url + "/1", "summary": BODY}]))
+    monkeypatch.setattr(bot.anthropic, "Anthropic", lambda **kw: pytest.fail("нет ключа — нет API"))
+    monkeypatch.setattr(bot, "DB_PATH", str(tmp_path / "p.db"))
+    for k in ("ANTHROPIC_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHANNEL_ID"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("DRY_RUN", "1")
+    monkeypatch.setenv("FORCE_RUN", "1")
+    bot.main()
+    assert "Kurs złotego rośnie" in capsys.readouterr().out
+
+
+def test_live_mode_requires_keys(monkeypatch):
+    for k in ("ANTHROPIC_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHANNEL_ID", "DRY_RUN"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("FORCE_RUN", "1")
+    with pytest.raises(SystemExit):
+        bot.main()

@@ -2,11 +2,24 @@ name: Polski B1 Bot
 
 on:
   schedule:
-    # 19:00 по варшавскому времени
-    # Лето (CEST, UTC+2): 17:00 UTC
-    # Зима (CET,  UTC+1): 18:00 UTC — в зимнее время выйдет в 18:00, тоже ок
+    # 19:00 по Варшаве. Две записи, потому что смещение от UTC меняется:
+    #   лето (CEST, UTC+2): 17:00 UTC
+    #   зима (CET,  UTC+1): 18:00 UTC
+    # Лишний запуск бот пропускает сам: проверяет час по Europe/Warsaw
+    # и то, что дайджест за сегодня ещё не публиковался.
     - cron: "0 17 * * *"
+    - cron: "0 18 * * *"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "DRY_RUN: печатать посты в лог, не отправлять в Telegram"
+        type: boolean
+        default: true
+
+# Два запуска не должны работать одновременно с одной базой
+concurrency:
+  group: publish
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -20,7 +33,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: published.db
-          key: published-db-${{ github.run_number }}
+          key: published-db-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             published-db-
 
@@ -33,9 +46,32 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Choose mode
+        # Боевая публикация только если в репозитории задана переменная
+        # PUBLISH_ENABLED=true (Settings → Secrets and variables → Actions → Variables).
+        # Ручной запуск по умолчанию — dry-run и без проверки времени.
+        env:
+          PUBLISH_ENABLED: ${{ vars.PUBLISH_ENABLED }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          dry_run=1
+          if [ "$PUBLISH_ENABLED" = "true" ]; then
+            if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$INPUT_DRY_RUN" = "false" ]; then
+              dry_run=0
+            fi
+          fi
+          force_run=0
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then force_run=1; fi
+          echo "DRY_RUN=$dry_run" >> "$GITHUB_ENV"
+          echo "FORCE_RUN=$force_run" >> "$GITHUB_ENV"
+          echo "DRY_RUN=$dry_run FORCE_RUN=$force_run"
+
       - name: Run bot
         env:
           ANTHROPIC_API_KEY:     ${{ secrets.ANTHROPIC_API_KEY }}
           TELEGRAM_BOT_TOKEN:    ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID:   ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          WYKOP_KEY:             ${{ secrets.WYKOP_KEY }}
+          WYKOP_SECRET:          ${{ secrets.WYKOP_SECRET }}
         run: python bot.py
