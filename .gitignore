@@ -1,1 +1,4 @@
-//
+__pycache__/
+*.pyc
+published.db
+.pytest_cache/
