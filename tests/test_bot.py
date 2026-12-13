@@ -488,3 +488,34 @@ def test_feed_check_stats_no_claude_no_db(monkeypatch, tmp_path, capsys):
     assert ">=200: 4/5" in out and ">=500: 2/5" in out
     assert "платных (по нашим признакам): 1" in out
     assert not (tmp_path / "p.db").exists()
+
+
+# ── Анонсы телепередач ──
+
+@pytest.mark.parametrize("title, body", [
+    ('Prof. Antoni Dudek "Gościu Wydarzeń". Oglądaj od godz. 19:15',
+     "W programie Gość Wydarzeń Marek Tejchman porozmawia z politologiem prof. Antonim Dudkiem. "
+     "Oglądaj od 19:15 w Polsacie, Polsat News, polsatnews.pl lub Interii."),
+    ('Dr Łukasz Adamski w programie "Najważniejsze pytania" [OGLĄDAJ]', "Rozmowa o Ukrainie."),
+    ("Debata o budżecie", "Zapraszamy do oglądania transmisji."),
+])
+def test_promo_detected(title, body):
+    assert bot.is_promo(title, body)
+
+
+@pytest.mark.parametrize("title, body", [
+    ("Zmiany w programie Czyste Powietrze", "Rząd zmienia zasady dotacji od stycznia."),
+    ("Minister w rozmowie na antenie RMF FM", "Minister zapowiedział nowe przepisy od godz. 6:00."),
+    ("Rekordowa oglądalność finału", "Mecz oglądało 10 mln widzów."),
+])
+def test_regular_news_not_promo(title, body):
+    assert not bot.is_promo(title, body)
+
+
+def test_promo_skipped_in_fetch(monkeypatch):
+    promo = ('Prof. Antoni Dudek "Gościu Wydarzeń". Oglądaj od godz. 19:15', "https://polsatnews.pl/p")
+    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+        {"title": promo[0], "link": promo[1], "summary": BODY},
+        {"title": "Strajk w PKP", "link": "https://polsatnews.pl/n", "summary": BODY},
+    ] if url == bot.RSS_FEEDS[0]["url"] else []))
+    assert [a["title"] for a in bot.fetch_articles(bot.RSS_FEEDS)] == ["Strajk w PKP"]

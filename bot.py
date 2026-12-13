@@ -32,6 +32,7 @@ import html
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from datetime import date as date_cls, datetime, timedelta, timezone
@@ -60,6 +61,15 @@ RSS_FEEDS = [
 ]
 
 SKIP_KEYWORDS = ["reklama", "konkurs", "wygraj", "sponsored", "#"]
+
+# Анонсы телепередач, а не новости: «Oglądaj od 19:15 w Polsacie…», «… [OGLĄDAJ]».
+# Ищутся в заголовке и тексте. Узкие признаки, чтобы не задеть обычные новости
+# («w programie Czyste Powietrze», «powiedział na antenie RMF FM»).
+PROMO_PATTERNS = [
+    re.compile(r"\bogl[aą]daj(cie)?\b", re.I),            # Oglądaj od 19:15 / [OGLĄDAJ]
+    re.compile(r"\bzapraszamy do ogl[aą]dania\b", re.I),
+    re.compile(r"\bgo(ść|ścia|ściem|ściu)\s+wydarze[ńn]\b", re.I),  # программа «Gość Wydarzeń»
+]
 
 # Платные материалы (Onet Premium, TVN24+). Признаки эвристические и
 # НЕ проверены на живых лентах — уточнить по реальным URL и тегам.
@@ -301,6 +311,12 @@ def warsaw_date(now: Optional[datetime] = None) -> str:
 # RSS парсинг
 # ─────────────────────────────────────────────
 
+def is_promo(title: str, body: str) -> bool:
+    """Анонс телепередачи (а не новость)."""
+    text = f"{title}\n{body}"
+    return any(p.search(text) for p in PROMO_PATTERNS)
+
+
 def is_premium(entry, url: str, title: str) -> bool:
     url_l, title_l = url.lower(), title.lower()
     if any(m in url_l for m in PREMIUM_URL_MARKERS):
@@ -357,6 +373,7 @@ def feed_check(feeds: list[dict]) -> None:
             url, title = e.get("link", ""), e.get("title", "")
             rows.append({"len": len(body), "field": field, "body": body, "title": title, "url": url,
                          "premium": is_premium(e, url, title),
+                         "promo": is_promo(title, body),
                          "has_date": bool(e.get("published_parsed")),
                          "has_author": bool(e.get("author") or e.get("dc_creator") or e.get("authors"))})
 
@@ -367,6 +384,10 @@ def feed_check(feeds: list[dict]) -> None:
               f" | 75% {pct(lens, .75)} | макс {lens[-1]}")
         passing = "  ".join(f">={t}: {sum(l >= t for l in lens)}/{len(lens)}" for t in FEED_CHECK_THRESHOLDS)
         print(f"  проходят порог: {passing}")
+        promos = [r for r in rows if r["promo"]]
+        print(f"  анонсов передач: {len(promos)}")
+        for r in promos:
+            print(f"    − {r['title']}  «{r['body'][:120]}»")
         print(f"  платных (по нашим признакам): {sum(r['premium'] for r in rows)}"
               f" | с датой: {sum(r['has_date'] for r in rows)} | с автором: {sum(r['has_author'] for r in rows)}")
 
@@ -389,7 +410,7 @@ def fetch_articles(feeds: list[dict]) -> list[dict]:
             if not feed.entries and feed.get("bozo"):
                 # feedparser не бросает исключений: без этого сбой ленты выглядит как «0 записей»
                 log.warning(f"[{feed_cfg['name']}] Лента не прочитана: {feed.get('bozo_exception')}")
-            skipped_premium = 0
+            skipped_premium = skipped_promo = 0
             for entry in feed.entries[:20]:
                 title = entry.get("title", "").strip()
                 url   = entry.get("link", "").strip()
@@ -399,6 +420,9 @@ def fetch_articles(feeds: list[dict]) -> list[dict]:
                     continue
                 if is_premium(entry, url, title):
                     skipped_premium += 1
+                    continue
+                if is_promo(title, body):
+                    skipped_promo += 1
                     continue
                 if any(kw in title.lower() for kw in SKIP_KEYWORDS):
                     continue
@@ -420,8 +444,9 @@ def fetch_articles(feeds: list[dict]) -> list[dict]:
                     "author":           author,
                     "published_parsed": entry.get("published_parsed"),
                 })
-            if skipped_premium:
-                log.info(f"[{feed_cfg['name']}] пропущено платных: {skipped_premium}")
+            if skipped_premium or skipped_promo:
+                log.info(f"[{feed_cfg['name']}] пропущено платных: {skipped_premium}, "
+                         f"анонсов передач: {skipped_promo}")
         except Exception as e:
             log.warning(f"[{feed_cfg['name']}] Ошибка: {e}")
     return articles
@@ -739,7 +764,8 @@ def main():
         return
 
     since = candidates_since(db, dry_run)
-    articles = load_candidates(db, since)
+    # Фильтр анонсов и для уже накопленных статей (собранных до появления фильтра)
+    articles = [a for a in load_candidates(db, since) if not is_promo(a["title"], a["body"])]
     log.info(f"Кандидатов с {since[:16]} UTC: {len(articles)}")
     if not articles:
         log.info("Нет новых статей. Завершение.")
