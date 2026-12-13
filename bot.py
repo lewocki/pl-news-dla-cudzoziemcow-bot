@@ -77,7 +77,13 @@ PREMIUM_URL_MARKERS   = ["/premium/", "premium.onet.pl", "tvn24.pl/plus/", "/tvn
 PREMIUM_TITLE_MARKERS = ["tvn24+", "onet premium", "[premium]", "(premium)"]
 PREMIUM_TAG_MARKERS   = ["premium", "tvn24+", "tvn24 plus"]
 
-MIN_TEXT_LENGTH        = 200
+# RSS отдаёт только лид (~200–400 символов, RMF24 — только заголовок), поэтому
+# короткие записи не выбрасываются: они считаются в популярности истории, а
+# порог применяется к суммарному тексту всех статей истории.
+MIN_STORY_TEXT_LENGTH  = 300   # символов фактов на историю, иначе честно не пересказать
+MAX_SOURCES_TEXT       = 6000  # предел текста источников в промпте B1
+POST_LEN_MIN           = 250   # гибкая длина поста: ≈ объём фактов, в этих границах
+POST_LEN_MAX           = 700
 MIN_RELEVANCE_SCORE    = 6   # важность из 10 — основной порог
 MIN_RELEVANCE_FALLBACK = 4   # если сильных историй меньше топ-N, добор из 4–5; ниже — никогда
 POSTS_PER_DIGEST_MAX   = 5   # топ-N недели; для топ-10 поменять здесь
@@ -138,13 +144,19 @@ STYL:
 - Bez metafor, idiomów, przenośni
 
 DŁUGOŚĆ TEKSTU:
-- Łącznie 500-700 znaków (BEZ tytułu i słowniczka)
-- 2-3 akapity, każdy 2-3 zdania
+- Długość jest podana w wiadomości (BEZ tytułu i słowniczka) – zależy od tego, ile faktów jest w źródłach
+- 1-3 akapity, każdy 2-3 zdania
+
+FAKTY:
+- Używaj TYLKO faktów ze źródeł. Nie dodawaj faktów, liczb, nazwisk, dat, przyczyn ani tła, których nie ma w źródłach
+- Lepiej krótszy tekst niż wymyślone szczegóły
+- Źródła to ta sama sprawa z różnych redakcji. Połącz fakty. Jeśli źródła się różnią, napisz, które źródło co podaje
+- Pisz własnymi słowami, nie kopiuj zdań ze źródeł
 
 ## Format odpowiedzi – TYLKO JSON, zero tekstu poza JSON:
 {
   "tytul": "prosty tytuł, max 8 słów, bez skrótów",
-  "tekst": "2-3 akapity oddzielone \\n\\n. Łącznie 500-700 znaków.",
+  "tekst": "1-3 akapity oddzielone \\n\\n. Długość jak w wiadomości.",
   "slowniczek": [
     {"slowo": "słowo z oryginału", "znaczenie": "proste wyjaśnienie po polsku, 1 zdanie"},
     {"slowo": "...", "znaczenie": "..."},
@@ -347,7 +359,7 @@ FEED_CHECK_THRESHOLDS = (200, 300, 500, 700)
 def feed_check(feeds: list[dict]) -> None:
     """
     FEED_CHECK=1: проверка лент без Claude и без базы. Печатает, сколько текста
-    дают записи каждого источника, чтобы выбрать MIN_TEXT_LENGTH по данным.
+    дают записи каждого источника, чтобы проверять пороги длины по данным.
     """
     def pct(sorted_vals: list[int], q: float) -> int:
         return sorted_vals[min(len(sorted_vals) - 1, int(q * len(sorted_vals)))]
@@ -397,7 +409,8 @@ def feed_check(feeds: list[dict]) -> None:
             tail = f" … {r['body'][-80:]}" if r["len"] > 300 else ""
             print(f"\n  [{label}, {r['len']} симв., {r['field']}]{' [ПЛАТНАЯ]' if r['premium'] else ''}"
                   f"\n    {r['title']}\n    {r['url']}\n    «{r['body'][:220]}{tail}»")
-    print(f"\n{'═' * 70}\nСейчас MIN_TEXT_LENGTH = {MIN_TEXT_LENGTH}, берутся первые 20 записей каждой ленты.")
+    print(f"\n{'═' * 70}\nПорог текста истории MIN_STORY_TEXT_LENGTH = {MIN_STORY_TEXT_LENGTH} "
+          f"(сумма текстов всех статей истории), берутся все записи ленты.")
 
 
 def fetch_articles(feeds: list[dict]) -> list[dict]:
@@ -411,7 +424,7 @@ def fetch_articles(feeds: list[dict]) -> list[dict]:
                 # feedparser не бросает исключений: без этого сбой ленты выглядит как «0 записей»
                 log.warning(f"[{feed_cfg['name']}] Лента не прочитана: {feed.get('bozo_exception')}")
             skipped_premium = skipped_promo = 0
-            for entry in feed.entries[:20]:
+            for entry in feed.entries:
                 title = entry.get("title", "").strip()
                 url   = entry.get("link", "").strip()
                 body, _ = _entry_body(entry)
@@ -425,8 +438,6 @@ def fetch_articles(feeds: list[dict]) -> list[dict]:
                     skipped_promo += 1
                     continue
                 if any(kw in title.lower() for kw in SKIP_KEYWORDS):
-                    continue
-                if len(body) < MIN_TEXT_LENGTH:
                     continue
 
                 author = (
@@ -455,20 +466,65 @@ def fetch_articles(feeds: list[dict]) -> list[dict]:
 # Истории, скоринг и ранжирование
 # ─────────────────────────────────────────────
 
+def story_sources(story: list[dict], rep: Optional[dict] = None) -> list[dict]:
+    """
+    Тексты статей истории для пересказа: без повторов (одинаковый текст,
+    текст = заголовок, как у RMF24), сначала основная статья, затем по длине,
+    в пределах MAX_SOURCES_TEXT. У записи без своего текста остаётся заголовок.
+    """
+    def norm(t: str) -> str:
+        return " ".join(t.lower().split())
+
+    ordered = sorted(story, key=lambda a: (a is not rep, -len(a.get("body", ""))))
+    pieces, seen_bodies, total = [], [], 0
+    for a in ordered:
+        body = a.get("body", "")
+        nb = norm(body)
+        if not nb or nb == norm(a["title"]) or any(nb in sb for sb in seen_bodies):
+            body = ""          # только заголовок
+        if body and total + len(body) > MAX_SOURCES_TEXT:
+            continue
+        if body:
+            seen_bodies.append(nb)
+            total += len(body)
+        pieces.append({"source": a["source"], "url": a["url"], "title": a["title"],
+                       "body": body, "published_parsed": a.get("published_parsed")})
+    return pieces
+
+
+def facts_length(pieces: list[dict]) -> int:
+    """Сколько символов фактов в истории: сумма неповторяющихся текстов статей."""
+    return sum(len(p["body"]) for p in pieces)
+
+
+def target_length(facts_len: int) -> tuple[int, int]:
+    """Гибкая длина поста: верх ≈ объём фактов (250–700), низ на 150 меньше."""
+    hi = min(POST_LEN_MAX, max(POST_LEN_MIN + 100, round(facts_len, -1)))
+    return max(POST_LEN_MIN, hi - 150), hi
+
+
 def build_stories(articles: list[dict]) -> list[dict]:
     """
     Группирует статьи в истории и возвращает по одной статье на историю
-    (поле _story — все статьи истории, _pop — популярность истории).
+    (_story — все статьи истории, _sources — тексты для пересказа,
+    _pop — популярность). Истории, где фактов меньше MIN_STORY_TEXT_LENGTH,
+    отбрасываются: из одного заголовка честно пост не написать.
     """
     stories = group_stories(articles)
-    reps = []
+    reps, too_short = [], 0
     for story in stories:
         rep = pick_representative(story)
+        pieces = story_sources(story, rep)
+        if facts_length(pieces) < MIN_STORY_TEXT_LENGTH:
+            too_short += 1
+            continue
         pop = score_story(rep, story)
-        rep["_story"] = story
-        rep["_pop"]   = pop["total"]
+        rep["_story"]   = story
+        rep["_sources"] = pieces
+        rep["_pop"]     = pop["total"]
         reps.append(rep)
-    log.info(f"Статей: {len(articles)} → историй: {len(reps)}")
+    log.info(f"Статей: {len(articles)} → историй: {len(stories)}, "
+             f"из них мало текста (< {MIN_STORY_TEXT_LENGTH}): {too_short}, в работе: {len(reps)}")
     return reps
 
 
@@ -610,18 +666,33 @@ def prepare_digest(
 # B1 rewrite
 # ─────────────────────────────────────────────
 
+def _fmt_date(pub) -> str:
+    if not pub:
+        return "data nieznana"
+    return (datetime.fromtimestamp(calendar.timegm(pub), timezone.utc)
+            .astimezone(TIMEZONE).strftime("%d.%m.%Y"))
+
+
+def build_b1_prompt(article: dict) -> str:
+    pieces = article.get("_sources") or story_sources([article], article)
+    lo, hi = target_length(facts_length(pieces))
+    blocks = []
+    for i, pc in enumerate(pieces, 1):
+        block = f"[{i}] {pc['source']}, {_fmt_date(pc['published_parsed'])}\nTytuł: {pc['title']}"
+        if pc["body"]:
+            block += f"\n{pc['body']}"
+        blocks.append(block)
+    return (
+        f"Post ukaże się: {datetime.now(TIMEZONE):%d.%m.%Y}. Przy źródłach są daty publikacji. "
+        "Nie używaj słów „dziś”, „wczoraj”, „jutro” w znaczeniu ze źródeł – podaj dzień tygodnia albo datę.\n"
+        f"Długość tekstu: {lo}-{hi} znaków (bez tytułu i słowniczka).\n\n"
+        f"Przepisz na B1. Źródła ({len(pieces)}) – ta sama sprawa z różnych redakcji:\n\n"
+        + "\n\n".join(blocks)
+    )
+
+
 def rewrite_to_b1(client: anthropic.Anthropic, article: dict) -> Optional[dict]:
-    pub = article.get("published_parsed")
-    date_note = ""
-    if pub:
-        pub_local = datetime.fromtimestamp(calendar.timegm(pub), timezone.utc).astimezone(TIMEZONE)
-        date_note = (
-            f"Oryginał opublikowano: {pub_local:%d.%m.%Y}. "
-            f"Post ukaże się: {datetime.now(TIMEZONE):%d.%m.%Y}. "
-            "Nie używaj słów „dziś”, „wczoraj”, „jutro” w znaczeniu z oryginału – "
-            "podaj dzień tygodnia albo datę.\n\n"
-        )
-    prompt = f"{date_note}Przepisz na B1:\n\nTytuł: {article['title']}\n\n{article['body']}"
+    prompt = build_b1_prompt(article)
     try:
         response = client.beta.messages.create(
             model=B1_MODEL,
@@ -653,8 +724,9 @@ def _e(text) -> str:
     return html.escape(str(text), quote=True)
 
 
-def format_post(b1: dict, source: str, url: str, pop_score: int = 0, author: str = "",
+def format_post(b1: dict, sources: list[tuple[str, str]], pop_score: int = 0, author: str = "",
                 position: Optional[tuple[int, int]] = None) -> str:
+    """sources — [(название, url)], первым основной источник; повторы по названию убираются."""
     emoji     = b1.get("emoji") or "📰"
     number    = f"<b>{position[0]}/{position[1]}</b> · " if position else ""
     hot_badge = " 🔥" if pop_score >= 7 else (" 📈" if pop_score >= 5 else "")
@@ -669,10 +741,27 @@ def format_post(b1: dict, source: str, url: str, pop_score: int = 0, author: str
         f"{number}{_e(emoji)} <b>{_e(b1['tytul'])}</b>{hot_badge}\n\n"
         f"{_e(b1['tekst'])}\n\n"
         + (f"📖 <b>Słowniczek:</b>\n{slowniczek}\n\n" if slowniczek else "")
-        + f'🔗 <a href="{_e(url)}">Przeczytaj oryginał — {_e(source)}</a>\n'
+        + _sources_line(sources)
         + (f"✍️ Autor: {_e(author)}\n" if author else "")
         + "\n#polskiB1 #nauka_polskiego"
     )
+
+MAX_SOURCE_LINKS = 4
+
+
+def _sources_line(sources: list[tuple[str, str]]) -> str:
+    uniq, seen = [], set()
+    for name, url in sources:
+        if name not in seen:
+            seen.add(name)
+            uniq.append((name, url))
+    uniq = uniq[:MAX_SOURCE_LINKS]
+    if len(uniq) == 1:
+        name, url = uniq[0]
+        return f'🔗 <a href="{_e(url)}">Przeczytaj oryginał — {_e(name)}</a>\n'
+    links = " · ".join(f'<a href="{_e(url)}">{_e(name)}</a>' for name, url in uniq)
+    return f"🔗 Źródła: {links}\n"
+
 
 def format_header(items: list[dict], today: date_cls) -> str:
     """Пост-оглавление выпуска: «Top 5 tygodnia» и B1-заголовки по порядку."""
@@ -778,8 +867,10 @@ def main():
         log.info("DRY_RUN без ANTHROPIC_API_KEY: истории по популярности (без оценки ИИ)")
         for i, s in enumerate(sorted(stories, key=lambda a: a["_pop"], reverse=True), 1):
             sources = ", ".join(sorted({a["source"] for a in s["_story"]}))
+            facts = facts_length(s["_sources"])
+            lo, hi = target_length(facts)
             print(f"{i:>3}. pop={s['_pop']} [{sources}] {s['title']}\n     {s['url']}"
-                  f"\n     текст: {len(s['body'])} симв.")
+                  f"\n     фактов: {facts} симв. из {len(s['_sources'])} статей → пост {lo}–{hi} симв.")
         return
 
     claude = anthropic.Anthropic(api_key=anthropic_key)
@@ -802,7 +893,7 @@ def main():
     n = len(ready)
     header = format_header([b1 for _, b1 in ready], datetime.now(TIMEZONE).date())
     posts = [
-        (article, format_post(b1, article["source"], article["url"],
+        (article, format_post(b1, [(pc["source"], pc["url"]) for pc in article["_sources"]],
                               pop_score=article["_pop"],
                               author=article.get("author", ""),
                               position=(i, n)))

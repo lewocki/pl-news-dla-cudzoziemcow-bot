@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import bot          # noqa: E402
 import popularity   # noqa: E402
 
-BODY = "Treść artykułu. " * 20  # > MIN_TEXT_LENGTH
+BODY = "Treść artykułu. " * 20  # 320 символов > MIN_STORY_TEXT_LENGTH
 
 
 def art(title, source, url=None, body=BODY):
@@ -65,7 +65,7 @@ def test_format_post_escapes_html_and_markdown_chars():
           "slowniczek": [{"slowo": "a<b", "znaczenie": "x & y"}] * 5 + [{"slowo": "szósty", "znaczenie": "nie"}],
           "emoji": "🏛"}
     url = 'https://example.pl/a_b(c)?x=1&y="2"'
-    post = bot.format_post(b1, "Onet", url, pop_score=8, author="Jan <Kowalski>")
+    post = bot.format_post(b1, [("Onet", url)], pop_score=8, author="Jan <Kowalski>")
     assert "<ZUS>" not in post and "&lt;ZUS&gt;" in post
     assert 'href="https://example.pl/a_b(c)?x=1&amp;y=&quot;2&quot;"' in post
     assert post.count("• <b>") == 5 and "szósty" not in post
@@ -78,7 +78,7 @@ def test_format_post_escapes_html_and_markdown_chars():
 
 
 def test_format_post_survives_bad_slowniczek():
-    post = bot.format_post({"tytul": "T", "tekst": "X", "slowniczek": [{"slowo": "a"}, "zle", None]}, "Onet", "https://x.pl")
+    post = bot.format_post({"tytul": "T", "tekst": "X", "slowniczek": [{"slowo": "a"}, "zle", None]}, [("Onet", "https://x.pl")])
     assert "Słowniczek" not in post
 
 
@@ -406,7 +406,7 @@ def test_rewrite_prompt_has_original_date():
     a["published_parsed"] = time.gmtime(datetime(2026, 12, 12, 10, tzinfo=timezone.utc).timestamp())
     assert bot.rewrite_to_b1(fake, a)["tytul"]
     prompt = captured["messages"][0]["content"]
-    assert "Oryginał opublikowano: 12.12.2026" in prompt and "dziś" in prompt
+    assert "[1] Onet, 12.12.2026" in prompt and "dziś" in prompt
 
 
 def test_coverage_replaces_freshness():
@@ -519,3 +519,83 @@ def test_promo_skipped_in_fetch(monkeypatch):
         {"title": "Strajk w PKP", "link": "https://polsatnews.pl/n", "summary": BODY},
     ] if url == bot.RSS_FEEDS[0]["url"] else []))
     assert [a["title"] for a in bot.fetch_articles(bot.RSS_FEEDS)] == ["Strajk w PKP"]
+
+
+# ── Объединение статей истории и гибкая длина поста ──
+
+ONET_ATAK = ("W sobotę wieczorem Rosja ponownie zaatakowała Ukrainę. \"Sytuacja jest monitorowana. "
+             "Podniesiono gotowość Systemu Obrony Powietrznej RP\" — głosi komunikat Rządowego Centrum Bezpieczeństwa.")
+POLSAT_ATAK = ("Dowództwo Operacyjne Rodzajów Sił Zbrojnych poinformowało o uruchomieniu sił w związku z aktywnością "
+               "lotnictwa dalekiego zasięgu Federacji Rosyjskiej. Działania mają charakter prewencyjny i są ukierunkowane "
+               "na zabezpieczenie polskiej przestrzeni powietrznej, zwłaszcza w rejonach przygranicznych. "
+               "Po około godzinie wojsko zakończyło działania.")
+
+
+def _atak_story():
+    return [
+        art('Atak Rosji na Ukrainę. Polska uruchomiła "niezbędne siły i środki"', "Onet",
+            url="https://onet.pl/atak", body=ONET_ATAK),
+        art("Atak Rosji na Ukrainę. Pilny komunikat DORSZ, wojsko uruchomiło siły", "Polsat News",
+            url="https://polsatnews.pl/atak", body=POLSAT_ATAK),
+        art("Atak Rosji na Ukrainę. Polska poderwała myśliwce", "RMF24",
+            url="https://rmf24.pl/atak", body="Atak Rosji na Ukrainę. Polska poderwała myśliwce"),
+    ]
+
+
+def test_real_story_merged_from_short_leads():
+    articles = _atak_story()
+    assert len(popularity.group_stories(articles)) == 1
+    [rep] = bot.build_stories(articles)
+    assert len(ONET_ATAK) < bot.MIN_STORY_TEXT_LENGTH          # по отдельности Onet бы не прошёл
+    assert bot.facts_length(rep["_sources"]) == len(ONET_ATAK) + len(POLSAT_ATAK)
+    assert [p["source"] for p in rep["_sources"]] == ["Polsat News", "Onet", "RMF24"]
+    assert rep["_sources"][2]["body"] == ""                    # у RMF24 только заголовок
+    assert rep["_pop"] >= 3                                    # RMF24 считается в популярности
+
+
+def test_title_only_story_dropped():
+    rmf = art("Polska poderwała myśliwce. Komunikat DORSZ", "RMF24", body="Polska poderwała myśliwce. Komunikat DORSZ")
+    assert bot.build_stories([rmf]) == []
+
+
+def test_story_sources_dedupe_and_cap(monkeypatch):
+    same = art("Kurs złotego rośnie mocno", "Onet", url="https://onet.pl/z", body="x" * 400)
+    copy = art("Kurs złotego rośnie mocno dziś", "TVN24", url="https://tvn24.pl/z", body="x" * 400)
+    other = art("Złoty rośnie mocno kurs", "Polsat News", url="https://p.pl/z", body="y" * 400)
+    pieces = bot.story_sources([same, copy, other], same)
+    assert [p["body"] != "" for p in pieces] == [True, False, True]  # одинаковый текст TVN24 не дублируется
+    monkeypatch.setattr(bot, "MAX_SOURCES_TEXT", 500)
+    assert bot.facts_length(bot.story_sources([same, other], same)) == 400
+
+
+@pytest.mark.parametrize("facts, expected", [
+    (300, (250, 350)), (580, (430, 580)), (650, (500, 650)), (2000, (550, 700)),
+])
+def test_target_length(facts, expected):
+    assert bot.target_length(facts) == expected
+
+
+def test_b1_prompt_has_all_sources_and_length():
+    [rep] = bot.build_stories(_atak_story())
+    prompt = bot.build_b1_prompt(rep)
+    assert "Źródła (3)" in prompt and "[1] Polsat News" in prompt and "[2] Onet" in prompt
+    assert "Długość tekstu: 380-530 znaków" in prompt   # фактов 187 + 343 = 530
+    assert ONET_ATAK in prompt and POLSAT_ATAK in prompt
+    assert "Nie dodawaj faktów" in bot.SYSTEM_PROMPT and "500-700" not in bot.SYSTEM_PROMPT
+
+
+def test_post_links_all_sources():
+    b1 = {"tytul": "T", "tekst": "X"}
+    multi = bot.format_post(b1, [("Polsat News", "https://p.pl/1"), ("Onet", "https://o.pl/1"),
+                                 ("Onet", "https://o.pl/2")])
+    assert '🔗 Źródła: <a href="https://p.pl/1">Polsat News</a> · <a href="https://o.pl/1">Onet</a>\n' in multi
+    single = bot.format_post(b1, [("Onet", "https://o.pl/1")])
+    assert '🔗 <a href="https://o.pl/1">Przeczytaj oryginał — Onet</a>' in single
+
+
+def test_fetch_keeps_short_entries_and_all_of_them(monkeypatch):
+    entries = [{"title": f"Krótka wiadomość {i}", "link": f"https://rmf24.pl/{i}", "summary": f"Krótka wiadomość {i}"}
+               for i in range(50)]
+    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(
+        entries=entries if url == bot.RSS_FEEDS[0]["url"] else []))
+    assert len(bot.fetch_articles(bot.RSS_FEEDS)) == 50
