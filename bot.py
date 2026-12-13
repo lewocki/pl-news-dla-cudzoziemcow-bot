@@ -875,12 +875,6 @@ def main():
         log.info("Нет новых статей. Завершение.")
         return
 
-    if os.environ.get("TMP_STEM_DUMP", "1") == "1" and not anthropic_key:  # TEMP: tuning, revert
-        import json as _j, popularity as _p, re as _re
-        for a in articles:
-            bs = sorted({w[:5] for w in _re.findall(r"\b\w{4,}\b", (a["body"] or "").lower())})
-            print("STEMS\t" + _j.dumps({"s": a["source"], "t": a["title"], "ts": a["published_parsed"] and time.mktime(a["published_parsed"]), "b": bs}, ensure_ascii=False))
-
     stories = build_stories(articles)
 
     if not anthropic_key:
