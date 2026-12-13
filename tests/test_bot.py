@@ -242,7 +242,7 @@ def test_dry_run_end_to_end(monkeypatch, tmp_path, capsys):
             for t, l in entries.get(name, [])])
 
     fake = FakeClaude()
-    monkeypatch.setattr(bot.feedparser, "parse", fake_parse)
+    monkeypatch.setattr(bot, "parse_feed", fake_parse)
     monkeypatch.setattr(bot.anthropic, "Anthropic", lambda **kw: fake)
     monkeypatch.setattr(bot.httpx, "post", lambda *a, **k: pytest.fail("Telegram в DRY_RUN"))
     monkeypatch.setattr(bot.time, "sleep", lambda s: None)
@@ -272,7 +272,7 @@ def test_dry_run_end_to_end(monkeypatch, tmp_path, capsys):
 
 
 def test_dry_run_without_key_lists_stories(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(entries=[
         {"title": "Kurs złotego rośnie", "link": url + "/1", "summary": BODY}]))
     monkeypatch.setattr(bot.anthropic, "Anthropic", lambda **kw: pytest.fail("нет ключа — нет API"))
     monkeypatch.setattr(bot, "DB_PATH", str(tmp_path / "p.db"))
@@ -364,7 +364,7 @@ def _run_main(monkeypatch, tmp_path, now_iso, entries, fake=None):
     monkeypatch.setattr(bot, "warsaw_date",
                         lambda now=None: _dt(now_iso).astimezone(bot.TIMEZONE).date().isoformat())
     first_feed = bot.RSS_FEEDS[0]["url"]
-    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(entries=[
         {"title": t, "link": l, "summary": BODY} for t, l in entries] if url == first_feed else []))
     monkeypatch.setattr(bot.anthropic, "Anthropic",
                         lambda **kw: fake if fake else pytest.fail("Claude не должен вызываться"))
@@ -451,7 +451,7 @@ def test_live_publish_order_and_marks(monkeypatch, tmp_path):
     monkeypatch.setattr(bot.httpx, "post", lambda url, json, timeout:
                         sent.append(json["text"]) or SimpleNamespace(json=lambda: {"ok": True}))
     monkeypatch.setattr(bot.time, "sleep", lambda s: None)
-    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(entries=[
         {"title": "Nowe zasady karty pobytu", "link": "https://onet.pl/1", "summary": BODY},
         {"title": "Strajk w PKP: pociągi stoją", "link": "https://onet.pl/2", "summary": BODY},
     ] if url == bot.RSS_FEEDS[0]["url"] else []))
@@ -476,7 +476,7 @@ def test_feed_check_stats_no_claude_no_db(monkeypatch, tmp_path, capsys):
                for i, n in enumerate((150, 250, 450, 800))]
     entries.append({"title": "P", "link": "https://tvn24.pl/premium/1",
                     "content": [{"value": "<p>" + "y" * 600 + "</p>"}]})
-    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(
         entries=entries if url == bot.RSS_FEEDS[0]["url"] else [], get=lambda k, d=None: d))
     monkeypatch.setattr(bot.anthropic, "Anthropic", lambda **kw: pytest.fail("Claude в FEED_CHECK"))
     monkeypatch.setattr(bot, "DB_PATH", str(tmp_path / "p.db"))
@@ -514,7 +514,7 @@ def test_regular_news_not_promo(title, body):
 
 def test_promo_skipped_in_fetch(monkeypatch):
     promo = ('Prof. Antoni Dudek "Gościu Wydarzeń". Oglądaj od godz. 19:15', "https://polsatnews.pl/p")
-    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(entries=[
         {"title": promo[0], "link": promo[1], "summary": BODY},
         {"title": "Strajk w PKP", "link": "https://polsatnews.pl/n", "summary": BODY},
     ] if url == bot.RSS_FEEDS[0]["url"] else []))
@@ -596,6 +596,25 @@ def test_post_links_all_sources():
 def test_fetch_keeps_short_entries_and_all_of_them(monkeypatch):
     entries = [{"title": f"Krótka wiadomość {i}", "link": f"https://rmf24.pl/{i}", "summary": f"Krótka wiadomość {i}"}
                for i in range(50)]
-    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(
         entries=entries if url == bot.RSS_FEEDS[0]["url"] else []))
     assert len(bot.fetch_articles(bot.RSS_FEEDS)) == 50
+
+
+def test_parse_feed_timeout_and_errors(monkeypatch):
+    seen = {}
+
+    def slow(url, timeout, **kw):
+        seen["timeout"] = timeout
+        raise bot.httpx.ConnectTimeout("timed out")
+
+    monkeypatch.setattr(bot.httpx, "get", slow)
+    feed = bot.parse_feed("https://www.polsatnews.pl/rss/wszystkie.xml")
+    assert seen["timeout"] == bot.FEED_TIMEOUT and feed.entries == [] and feed.get("bozo")
+
+    rss = b"""<?xml version="1.0"?><rss version="2.0"><channel><title>T</title>
+      <item><title>Wiadomosc</title><link>https://x.pl/1</link><description>Tekst</description></item>
+    </channel></rss>"""
+    monkeypatch.setattr(bot.httpx, "get", lambda url, timeout, **kw: SimpleNamespace(content=rss, status_code=200))
+    feed = bot.parse_feed("https://x.pl/rss")
+    assert feed["status"] == 200 and feed.entries[0].title == "Wiadomosc"

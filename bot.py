@@ -342,6 +342,21 @@ def is_premium(entry, url: str, title: str) -> bool:
     return False
 
 
+FEED_TIMEOUT = 30  # секунд на ленту: без таймаута зависшая лента держала запуск 4,5 минуты
+
+
+def parse_feed(url: str):
+    """Скачивает ленту с таймаутом и разбирает её. Ошибка сети → пустая лента с bozo_exception."""
+    try:
+        resp = httpx.get(url, timeout=FEED_TIMEOUT, follow_redirects=True,
+                         headers={"User-Agent": "Mozilla/5.0 (compatible; rss-reader)"})
+        feed = feedparser.parse(resp.content)
+        feed["status"] = resp.status_code
+        return feed
+    except Exception as e:
+        return feedparser.FeedParserDict(entries=[], bozo=1, bozo_exception=e)
+
+
 def _entry_body(entry) -> tuple[str, str]:
     """Текст записи без HTML и поле, из которого он взят (content / summary / —)."""
     raw, field = "", "—"
@@ -368,7 +383,7 @@ def feed_check(feeds: list[dict]) -> None:
         name = feed_cfg["name"]
         print(f"\n{'═' * 70}\n{name}  {feed_cfg['url']}")
         try:
-            feed = feedparser.parse(feed_cfg["url"])
+            feed = parse_feed(feed_cfg["url"])
         except Exception as e:
             print(f"  ОШИБКА: {e}")
             continue
@@ -418,7 +433,7 @@ def fetch_articles(feeds: list[dict]) -> list[dict]:
     articles = []
     for feed_cfg in feeds:
         try:
-            feed = feedparser.parse(feed_cfg["url"])
+            feed = parse_feed(feed_cfg["url"])
             log.info(f"[{feed_cfg['name']}] {len(feed.entries)} записей")
             if not feed.entries and feed.get("bozo"):
                 # feedparser не бросает исключений: без этого сбой ленты выглядит как «0 записей»
@@ -871,6 +886,10 @@ def main():
             lo, hi = target_length(facts)
             print(f"{i:>3}. pop={s['_pop']} [{sources}] {s['title']}\n     {s['url']}"
                   f"\n     фактов: {facts} симв. из {len(s['_sources'])} статей → пост {lo}–{hi} симв.")
+            if len(s["_story"]) > 1:
+                for a in s["_story"]:
+                    if a is not s:
+                        print(f"       · [{a['source']}] {a['title']}")
         return
 
     claude = anthropic.Anthropic(api_key=anthropic_key)
