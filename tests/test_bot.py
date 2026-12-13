@@ -542,7 +542,13 @@ def _atak_story():
     ]
 
 
-def test_real_story_merged_from_short_leads():
+@pytest.fixture
+def loose_grouping(monkeypatch):
+    # Эти тесты проверяют объединение текстов истории, а не порог группировки
+    monkeypatch.setattr(popularity, "STORY_SIMILARITY", 0.1)
+
+
+def test_real_story_merged_from_short_leads(loose_grouping):
     articles = _atak_story()
     assert len(popularity.group_stories(articles)) == 1
     [rep] = bot.build_stories(articles)
@@ -575,7 +581,7 @@ def test_target_length(facts, expected):
     assert bot.target_length(facts) == expected
 
 
-def test_b1_prompt_has_all_sources_and_length():
+def test_b1_prompt_has_all_sources_and_length(loose_grouping):
     [rep] = bot.build_stories(_atak_story())
     prompt = bot.build_b1_prompt(rep)
     assert "Źródła (3)" in prompt and "[1] Polsat News" in prompt and "[2] Onet" in prompt
@@ -618,3 +624,47 @@ def test_parse_feed_timeout_and_errors(monkeypatch):
     monkeypatch.setattr(bot.httpx, "get", lambda url, timeout, **kw: SimpleNamespace(content=rss, status_code=200))
     feed = bot.parse_feed("https://x.pl/rss")
     assert feed["status"] == 200 and feed.entries[0].title == "Wiadomosc"
+
+
+# ── Группировка по TF-IDF: одни и те же люди ≠ одна история ──
+
+def _week_batch():
+    return [
+        art("Media ujawniają szczegóły rozmowy Donalda Trumpa z Wołodymyrem Zełenskim", "Onet",
+            body="Prezydent USA miał podnieść głos podczas napiętej rozmowy telefonicznej. Chodziło o plan pokojowy i terytoria."),
+        art("Napięta rozmowa prezydentów USA i Ukrainy. Trump miał podnieść głos", "RMF24",
+            body="Podczas rozmowy telefonicznej Trump podniósł głos na Zełenskiego. Spór dotyczył planu pokojowego i terytoriów."),
+        art("Wołodymyr Zełenski rozmawiał z Donaldem Tuskiem", "Onet",
+            body="Premier i prezydent Ukrainy omówili akcesję Ukrainy do Unii Europejskiej oraz dostawy energii."),
+        art("Donald Trump podpisał prowizorium budżetowe. USA uniknęły shutdownu", "Onet",
+            body="Kongres przyjął ustawę o tymczasowym finansowaniu rządu federalnego. Shutdown nie nastąpi."),
+        art("Tragiczny wypadek autokaru w Niemczech. Polskie MSZ o ofiarach", "Onet",
+            body="Autokar Flixbus przewrócił się na autostradzie w Bawarii. Nie żyją dwie osoby, wśród ofiar nie ma Polaków."),
+        art("Wypadek Flixbusa w Niemczech. Ofiary śmiertelne", "RMF24",
+            body="W Bawarii przewrócił się autokar Flixbus jadący przez Polskę. Dwie osoby nie żyją, kilkanaście jest rannych."),
+        art("Tragiczny wypadek na Podlasiu. Zderzenie autokaru z osobówką", "Polsat News",
+            body="Pod Białymstokiem samochód osobowy zderzył się z autokarem. Kierowca osobówki zginął na miejscu."),
+        art("Putin: wprowadziliśmy do służby pocisk nuklearny Sarmat", "RMF24",
+            body="Rosja wprowadziła do służby międzykontynentalny pocisk Sarmat, ogłosił Władimir Putin."),
+        art("Nowy pocisk w arsenale Rosji. Putin o Sarmacie", "Polsat News",
+            body="Władimir Putin ogłosił, że pocisk nuklearny Sarmat wszedł do służby w rosyjskiej armii."),
+        art("Kurs złotego rośnie, euro tanieje", "TVN24", body="Złoty umacnia się wobec euro i dolara po decyzji RPP."),
+    ]
+
+
+def _together(stories, *titles):
+    return any(all(any(a["title"].startswith(t) for a in s) for t in titles) for s in stories)
+
+
+def test_grouping_same_people_different_events_not_merged():
+    stories = popularity.group_stories(_week_batch())
+    assert not _together(stories, "Media ujawniają", "Wołodymyr Zełenski rozmawiał")  # Trump≠Tusk
+    assert not _together(stories, "Media ujawniają", "Donald Trump podpisał")        # Trump: разговор≠бюджет
+    assert not _together(stories, "Tragiczny wypadek autokaru", "Tragiczny wypadek na Podlasiu")
+
+
+def test_grouping_same_event_from_different_outlets_merged():
+    stories = popularity.group_stories(_week_batch())
+    assert _together(stories, "Media ujawniają", "Napięta rozmowa")
+    assert _together(stories, "Tragiczny wypadek autokaru", "Wypadek Flixbusa")
+    assert _together(stories, "Putin: wprowadziliśmy", "Nowy pocisk")
