@@ -18,6 +18,7 @@ popularity.py — группировка историй и скоринг поп
 
 import calendar
 import logging
+import math
 import os
 import re
 import time
@@ -52,29 +53,65 @@ def _keywords(title: str) -> set[str]:
 
 # ─────────────────────────────────────────────
 # 1. Группировка историй
-#    Минимум 2 общих значимых основы с ПЕРВОЙ статьёй истории = та же история.
-#    Сравнение только с первой статьёй, а не с любой, чтобы не склеивать
-#    цепочкой A~B~C разные новости в одну.
+#    Сходство статей — косинус TF-IDF по основам слов заголовка и текста
+#    (основы заголовка весят вдвое). IDF считается по всем статьям выпуска,
+#    поэтому частые имена (Trump, Tusk, Zełenski) почти ничего не весят,
+#    а редкие детали события (Sarmat, Flixbus, Czarzasty) весят много.
+#    Статья входит в историю, если её среднее сходство со ВСЕМИ статьями
+#    истории ≥ STORY_SIMILARITY; иначе начинает новую историю.
+#    Порог подобран на живых лентах (декабрь 2026, 165 статей): при 0.30
+#    ложных склеек нет, при 0.25 склеились два разных ДТП автобусов.
+#    Ошибка в сторону дробления безопаснее: тексты статей истории идут
+#    в B1-промпт вместе, а дробные части одной темы убирает редактор.
 # ─────────────────────────────────────────────
 
-MIN_SHARED_KEYWORDS = 2
+STORY_SIMILARITY = 0.30
+TITLE_WEIGHT = 2.0
+
+
+def _stems(text: str) -> set[str]:
+    words = re.findall(r"\b\w{4,}\b", (text or "").lower())
+    return {w[:STEM_LEN] for w in words if w not in PL_STOPWORDS}
+
+
+def _vectors(articles: list[dict]) -> list[dict[str, float]]:
+    docs = []
+    for a in articles:
+        title = _stems(a.get("title", ""))
+        docs.append((title, title | _stems(a.get("body", ""))))
+    df: dict[str, int] = {}
+    for _, words in docs:
+        for w in words:
+            df[w] = df.get(w, 0) + 1
+    n = len(docs)
+    vectors = []
+    for title, words in docs:
+        v = {w: math.log(1 + n / df[w]) * (TITLE_WEIGHT if w in title else 1.0) for w in words}
+        norm = math.sqrt(sum(x * x for x in v.values())) or 1.0
+        vectors.append({w: x / norm for w, x in v.items()})
+    return vectors
+
+
+def _cosine(a: dict[str, float], b: dict[str, float]) -> float:
+    if len(a) > len(b):
+        a, b = b, a
+    return sum(x * b.get(w, 0.0) for w, x in a.items())
 
 
 def group_stories(articles: list[dict]) -> list[list[dict]]:
-    stories: list[list[tuple[dict, set[str]]]] = []
-    for article in articles:
-        kw = _keywords(article["title"])
-        target = None
-        if len(kw) >= MIN_SHARED_KEYWORDS:
-            for story in stories:
-                if len(kw & story[0][1]) >= MIN_SHARED_KEYWORDS:
-                    target = story
-                    break
-        if target is None:
-            stories.append([(article, kw)])
+    vectors = _vectors(articles)
+    stories: list[list[int]] = []
+    for i, v in enumerate(vectors):
+        best, best_sim = None, STORY_SIMILARITY
+        for story in stories:
+            sim = sum(_cosine(v, vectors[j]) for j in story) / len(story)
+            if sim >= best_sim:
+                best, best_sim = story, sim
+        if best is None:
+            stories.append([i])
         else:
-            target.append((article, kw))
-    return [[a for a, _ in story] for story in stories]
+            best.append(i)
+    return [[articles[j] for j in story] for story in stories]
 
 
 def _pub_ts(article: dict) -> float:

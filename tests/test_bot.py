@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import bot          # noqa: E402
 import popularity   # noqa: E402
 
-BODY = "Treść artykułu. " * 20  # > MIN_TEXT_LENGTH
+BODY = "Treść artykułu. " * 20  # 320 символов > MIN_STORY_TEXT_LENGTH
 
 
 def art(title, source, url=None, body=BODY):
@@ -65,7 +65,7 @@ def test_format_post_escapes_html_and_markdown_chars():
           "slowniczek": [{"slowo": "a<b", "znaczenie": "x & y"}] * 5 + [{"slowo": "szósty", "znaczenie": "nie"}],
           "emoji": "🏛"}
     url = 'https://example.pl/a_b(c)?x=1&y="2"'
-    post = bot.format_post(b1, "Onet", url, pop_score=8, author="Jan <Kowalski>")
+    post = bot.format_post(b1, [("Onet", url)], pop_score=8, author="Jan <Kowalski>")
     assert "<ZUS>" not in post and "&lt;ZUS&gt;" in post
     assert 'href="https://example.pl/a_b(c)?x=1&amp;y=&quot;2&quot;"' in post
     assert post.count("• <b>") == 5 and "szósty" not in post
@@ -78,7 +78,7 @@ def test_format_post_escapes_html_and_markdown_chars():
 
 
 def test_format_post_survives_bad_slowniczek():
-    post = bot.format_post({"tytul": "T", "tekst": "X", "slowniczek": [{"slowo": "a"}, "zle", None]}, "Onet", "https://x.pl")
+    post = bot.format_post({"tytul": "T", "tekst": "X", "slowniczek": [{"slowo": "a"}, "zle", None]}, [("Onet", "https://x.pl")])
     assert "Słowniczek" not in post
 
 
@@ -242,7 +242,7 @@ def test_dry_run_end_to_end(monkeypatch, tmp_path, capsys):
             for t, l in entries.get(name, [])])
 
     fake = FakeClaude()
-    monkeypatch.setattr(bot.feedparser, "parse", fake_parse)
+    monkeypatch.setattr(bot, "parse_feed", fake_parse)
     monkeypatch.setattr(bot.anthropic, "Anthropic", lambda **kw: fake)
     monkeypatch.setattr(bot.httpx, "post", lambda *a, **k: pytest.fail("Telegram в DRY_RUN"))
     monkeypatch.setattr(bot.time, "sleep", lambda s: None)
@@ -272,7 +272,7 @@ def test_dry_run_end_to_end(monkeypatch, tmp_path, capsys):
 
 
 def test_dry_run_without_key_lists_stories(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(entries=[
         {"title": "Kurs złotego rośnie", "link": url + "/1", "summary": BODY}]))
     monkeypatch.setattr(bot.anthropic, "Anthropic", lambda **kw: pytest.fail("нет ключа — нет API"))
     monkeypatch.setattr(bot, "DB_PATH", str(tmp_path / "p.db"))
@@ -364,7 +364,7 @@ def _run_main(monkeypatch, tmp_path, now_iso, entries, fake=None):
     monkeypatch.setattr(bot, "warsaw_date",
                         lambda now=None: _dt(now_iso).astimezone(bot.TIMEZONE).date().isoformat())
     first_feed = bot.RSS_FEEDS[0]["url"]
-    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(entries=[
         {"title": t, "link": l, "summary": BODY} for t, l in entries] if url == first_feed else []))
     monkeypatch.setattr(bot.anthropic, "Anthropic",
                         lambda **kw: fake if fake else pytest.fail("Claude не должен вызываться"))
@@ -406,7 +406,7 @@ def test_rewrite_prompt_has_original_date():
     a["published_parsed"] = time.gmtime(datetime(2026, 12, 12, 10, tzinfo=timezone.utc).timestamp())
     assert bot.rewrite_to_b1(fake, a)["tytul"]
     prompt = captured["messages"][0]["content"]
-    assert "Oryginał opublikowano: 12.12.2026" in prompt and "dziś" in prompt
+    assert "[1] Onet, 12.12.2026" in prompt and "dziś" in prompt
 
 
 def test_coverage_replaces_freshness():
@@ -451,7 +451,7 @@ def test_live_publish_order_and_marks(monkeypatch, tmp_path):
     monkeypatch.setattr(bot.httpx, "post", lambda url, json, timeout:
                         sent.append(json["text"]) or SimpleNamespace(json=lambda: {"ok": True}))
     monkeypatch.setattr(bot.time, "sleep", lambda s: None)
-    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(entries=[
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(entries=[
         {"title": "Nowe zasady karty pobytu", "link": "https://onet.pl/1", "summary": BODY},
         {"title": "Strajk w PKP: pociągi stoją", "link": "https://onet.pl/2", "summary": BODY},
     ] if url == bot.RSS_FEEDS[0]["url"] else []))
@@ -476,7 +476,7 @@ def test_feed_check_stats_no_claude_no_db(monkeypatch, tmp_path, capsys):
                for i, n in enumerate((150, 250, 450, 800))]
     entries.append({"title": "P", "link": "https://tvn24.pl/premium/1",
                     "content": [{"value": "<p>" + "y" * 600 + "</p>"}]})
-    monkeypatch.setattr(bot.feedparser, "parse", lambda url: SimpleNamespace(
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(
         entries=entries if url == bot.RSS_FEEDS[0]["url"] else [], get=lambda k, d=None: d))
     monkeypatch.setattr(bot.anthropic, "Anthropic", lambda **kw: pytest.fail("Claude в FEED_CHECK"))
     monkeypatch.setattr(bot, "DB_PATH", str(tmp_path / "p.db"))
@@ -488,3 +488,183 @@ def test_feed_check_stats_no_claude_no_db(monkeypatch, tmp_path, capsys):
     assert ">=200: 4/5" in out and ">=500: 2/5" in out
     assert "платных (по нашим признакам): 1" in out
     assert not (tmp_path / "p.db").exists()
+
+
+# ── Анонсы телепередач ──
+
+@pytest.mark.parametrize("title, body", [
+    ('Prof. Antoni Dudek "Gościu Wydarzeń". Oglądaj od godz. 19:15',
+     "W programie Gość Wydarzeń Marek Tejchman porozmawia z politologiem prof. Antonim Dudkiem. "
+     "Oglądaj od 19:15 w Polsacie, Polsat News, polsatnews.pl lub Interii."),
+    ('Dr Łukasz Adamski w programie "Najważniejsze pytania" [OGLĄDAJ]', "Rozmowa o Ukrainie."),
+    ("Debata o budżecie", "Zapraszamy do oglądania transmisji."),
+])
+def test_promo_detected(title, body):
+    assert bot.is_promo(title, body)
+
+
+@pytest.mark.parametrize("title, body", [
+    ("Zmiany w programie Czyste Powietrze", "Rząd zmienia zasady dotacji od stycznia."),
+    ("Minister w rozmowie na antenie RMF FM", "Minister zapowiedział nowe przepisy od godz. 6:00."),
+    ("Rekordowa oglądalność finału", "Mecz oglądało 10 mln widzów."),
+])
+def test_regular_news_not_promo(title, body):
+    assert not bot.is_promo(title, body)
+
+
+def test_promo_skipped_in_fetch(monkeypatch):
+    promo = ('Prof. Antoni Dudek "Gościu Wydarzeń". Oglądaj od godz. 19:15', "https://polsatnews.pl/p")
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(entries=[
+        {"title": promo[0], "link": promo[1], "summary": BODY},
+        {"title": "Strajk w PKP", "link": "https://polsatnews.pl/n", "summary": BODY},
+    ] if url == bot.RSS_FEEDS[0]["url"] else []))
+    assert [a["title"] for a in bot.fetch_articles(bot.RSS_FEEDS)] == ["Strajk w PKP"]
+
+
+# ── Объединение статей истории и гибкая длина поста ──
+
+ONET_ATAK = ("W sobotę wieczorem Rosja ponownie zaatakowała Ukrainę. \"Sytuacja jest monitorowana. "
+             "Podniesiono gotowość Systemu Obrony Powietrznej RP\" — głosi komunikat Rządowego Centrum Bezpieczeństwa.")
+POLSAT_ATAK = ("Dowództwo Operacyjne Rodzajów Sił Zbrojnych poinformowało o uruchomieniu sił w związku z aktywnością "
+               "lotnictwa dalekiego zasięgu Federacji Rosyjskiej. Działania mają charakter prewencyjny i są ukierunkowane "
+               "na zabezpieczenie polskiej przestrzeni powietrznej, zwłaszcza w rejonach przygranicznych. "
+               "Po około godzinie wojsko zakończyło działania.")
+
+
+def _atak_story():
+    return [
+        art('Atak Rosji na Ukrainę. Polska uruchomiła "niezbędne siły i środki"', "Onet",
+            url="https://onet.pl/atak", body=ONET_ATAK),
+        art("Atak Rosji na Ukrainę. Pilny komunikat DORSZ, wojsko uruchomiło siły", "Polsat News",
+            url="https://polsatnews.pl/atak", body=POLSAT_ATAK),
+        art("Atak Rosji na Ukrainę. Polska poderwała myśliwce", "RMF24",
+            url="https://rmf24.pl/atak", body="Atak Rosji na Ukrainę. Polska poderwała myśliwce"),
+    ]
+
+
+@pytest.fixture
+def loose_grouping(monkeypatch):
+    # Эти тесты проверяют объединение текстов истории, а не порог группировки
+    monkeypatch.setattr(popularity, "STORY_SIMILARITY", 0.1)
+
+
+def test_real_story_merged_from_short_leads(loose_grouping):
+    articles = _atak_story()
+    assert len(popularity.group_stories(articles)) == 1
+    [rep] = bot.build_stories(articles)
+    assert len(ONET_ATAK) < bot.MIN_STORY_TEXT_LENGTH          # по отдельности Onet бы не прошёл
+    assert bot.facts_length(rep["_sources"]) == len(ONET_ATAK) + len(POLSAT_ATAK)
+    assert [p["source"] for p in rep["_sources"]] == ["Polsat News", "Onet", "RMF24"]
+    assert rep["_sources"][2]["body"] == ""                    # у RMF24 только заголовок
+    assert rep["_pop"] >= 3                                    # RMF24 считается в популярности
+
+
+def test_title_only_story_dropped():
+    rmf = art("Polska poderwała myśliwce. Komunikat DORSZ", "RMF24", body="Polska poderwała myśliwce. Komunikat DORSZ")
+    assert bot.build_stories([rmf]) == []
+
+
+def test_story_sources_dedupe_and_cap(monkeypatch):
+    same = art("Kurs złotego rośnie mocno", "Onet", url="https://onet.pl/z", body="x" * 400)
+    copy = art("Kurs złotego rośnie mocno dziś", "TVN24", url="https://tvn24.pl/z", body="x" * 400)
+    other = art("Złoty rośnie mocno kurs", "Polsat News", url="https://p.pl/z", body="y" * 400)
+    pieces = bot.story_sources([same, copy, other], same)
+    assert [p["body"] != "" for p in pieces] == [True, False, True]  # одинаковый текст TVN24 не дублируется
+    monkeypatch.setattr(bot, "MAX_SOURCES_TEXT", 500)
+    assert bot.facts_length(bot.story_sources([same, other], same)) == 400
+
+
+@pytest.mark.parametrize("facts, expected", [
+    (300, (250, 350)), (580, (430, 580)), (650, (500, 650)), (2000, (550, 700)),
+])
+def test_target_length(facts, expected):
+    assert bot.target_length(facts) == expected
+
+
+def test_b1_prompt_has_all_sources_and_length(loose_grouping):
+    [rep] = bot.build_stories(_atak_story())
+    prompt = bot.build_b1_prompt(rep)
+    assert "Źródła (3)" in prompt and "[1] Polsat News" in prompt and "[2] Onet" in prompt
+    assert "Długość tekstu: 380-530 znaków" in prompt   # фактов 187 + 343 = 530
+    assert ONET_ATAK in prompt and POLSAT_ATAK in prompt
+    assert "Nie dodawaj faktów" in bot.SYSTEM_PROMPT and "500-700" not in bot.SYSTEM_PROMPT
+
+
+def test_post_links_all_sources():
+    b1 = {"tytul": "T", "tekst": "X"}
+    multi = bot.format_post(b1, [("Polsat News", "https://p.pl/1"), ("Onet", "https://o.pl/1"),
+                                 ("Onet", "https://o.pl/2")])
+    assert '🔗 Źródła: <a href="https://p.pl/1">Polsat News</a> · <a href="https://o.pl/1">Onet</a>\n' in multi
+    single = bot.format_post(b1, [("Onet", "https://o.pl/1")])
+    assert '🔗 <a href="https://o.pl/1">Przeczytaj oryginał — Onet</a>' in single
+
+
+def test_fetch_keeps_short_entries_and_all_of_them(monkeypatch):
+    entries = [{"title": f"Krótka wiadomość {i}", "link": f"https://rmf24.pl/{i}", "summary": f"Krótka wiadomość {i}"}
+               for i in range(50)]
+    monkeypatch.setattr(bot, "parse_feed", lambda url: SimpleNamespace(
+        entries=entries if url == bot.RSS_FEEDS[0]["url"] else []))
+    assert len(bot.fetch_articles(bot.RSS_FEEDS)) == 50
+
+
+def test_parse_feed_timeout_and_errors(monkeypatch):
+    seen = {}
+
+    def slow(url, timeout, **kw):
+        seen["timeout"] = timeout
+        raise bot.httpx.ConnectTimeout("timed out")
+
+    monkeypatch.setattr(bot.httpx, "get", slow)
+    feed = bot.parse_feed("https://www.polsatnews.pl/rss/wszystkie.xml")
+    assert seen["timeout"] == bot.FEED_TIMEOUT and feed.entries == [] and feed.get("bozo")
+
+    rss = b"""<?xml version="1.0"?><rss version="2.0"><channel><title>T</title>
+      <item><title>Wiadomosc</title><link>https://x.pl/1</link><description>Tekst</description></item>
+    </channel></rss>"""
+    monkeypatch.setattr(bot.httpx, "get", lambda url, timeout, **kw: SimpleNamespace(content=rss, status_code=200))
+    feed = bot.parse_feed("https://x.pl/rss")
+    assert feed["status"] == 200 and feed.entries[0].title == "Wiadomosc"
+
+
+# ── Группировка по TF-IDF: одни и те же люди ≠ одна история ──
+
+def _week_batch():
+    return [
+        art("Media ujawniają szczegóły rozmowy Donalda Trumpa z Wołodymyrem Zełenskim", "Onet",
+            body="Prezydent USA miał podnieść głos podczas napiętej rozmowy telefonicznej. Chodziło o plan pokojowy i terytoria."),
+        art("Napięta rozmowa prezydentów USA i Ukrainy. Trump miał podnieść głos", "RMF24",
+            body="Podczas rozmowy telefonicznej Trump podniósł głos na Zełenskiego. Spór dotyczył planu pokojowego i terytoriów."),
+        art("Wołodymyr Zełenski rozmawiał z Donaldem Tuskiem", "Onet",
+            body="Premier i prezydent Ukrainy omówili akcesję Ukrainy do Unii Europejskiej oraz dostawy energii."),
+        art("Donald Trump podpisał prowizorium budżetowe. USA uniknęły shutdownu", "Onet",
+            body="Kongres przyjął ustawę o tymczasowym finansowaniu rządu federalnego. Shutdown nie nastąpi."),
+        art("Tragiczny wypadek autokaru w Niemczech. Polskie MSZ o ofiarach", "Onet",
+            body="Autokar Flixbus przewrócił się na autostradzie w Bawarii. Nie żyją dwie osoby, wśród ofiar nie ma Polaków."),
+        art("Wypadek Flixbusa w Niemczech. Ofiary śmiertelne", "RMF24",
+            body="W Bawarii przewrócił się autokar Flixbus jadący przez Polskę. Dwie osoby nie żyją, kilkanaście jest rannych."),
+        art("Tragiczny wypadek na Podlasiu. Zderzenie autokaru z osobówką", "Polsat News",
+            body="Pod Białymstokiem samochód osobowy zderzył się z autokarem. Kierowca osobówki zginął na miejscu."),
+        art("Putin: wprowadziliśmy do służby pocisk nuklearny Sarmat", "RMF24",
+            body="Rosja wprowadziła do służby międzykontynentalny pocisk Sarmat, ogłosił Władimir Putin."),
+        art("Nowy pocisk w arsenale Rosji. Putin o Sarmacie", "Polsat News",
+            body="Władimir Putin ogłosił, że pocisk nuklearny Sarmat wszedł do służby w rosyjskiej armii."),
+        art("Kurs złotego rośnie, euro tanieje", "TVN24", body="Złoty umacnia się wobec euro i dolara po decyzji RPP."),
+    ]
+
+
+def _together(stories, *titles):
+    return any(all(any(a["title"].startswith(t) for a in s) for t in titles) for s in stories)
+
+
+def test_grouping_same_people_different_events_not_merged():
+    stories = popularity.group_stories(_week_batch())
+    assert not _together(stories, "Media ujawniają", "Wołodymyr Zełenski rozmawiał")  # Trump≠Tusk
+    assert not _together(stories, "Media ujawniają", "Donald Trump podpisał")        # Trump: разговор≠бюджет
+    assert not _together(stories, "Tragiczny wypadek autokaru", "Tragiczny wypadek na Podlasiu")
+
+
+def test_grouping_same_event_from_different_outlets_merged():
+    stories = popularity.group_stories(_week_batch())
+    assert _together(stories, "Media ujawniają", "Napięta rozmowa")
+    assert _together(stories, "Tragiczny wypadek autokaru", "Wypadek Flixbusa")
+    assert _together(stories, "Putin: wprowadziliśmy", "Nowy pocisk")
