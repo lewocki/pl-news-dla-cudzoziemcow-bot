@@ -21,6 +21,8 @@ Env vars:
                         популярности (проверка RSS, без затрат на API)
   FORCE_RUN=1           сделать выпуск сейчас: не проверять день и час и то,
                         был ли уже выпуск сегодня
+  FEED_CHECK=1          только проверить ленты: статистика длины текстов и
+                        примеры записей. Claude не вызывается, база не меняется
   WYKOP_KEY, WYKOP_SECRET  необязательны, включают сигнал Wykop
 """
 
@@ -312,6 +314,71 @@ def is_premium(entry, url: str, title: str) -> bool:
     return False
 
 
+def _entry_body(entry) -> tuple[str, str]:
+    """Текст записи без HTML и поле, из которого он взят (content / summary / —)."""
+    raw, field = "", "—"
+    if entry.get("content"):
+        raw, field = entry["content"][0].get("value", ""), "content"
+    elif entry.get("summary"):
+        raw, field = entry.get("summary", ""), "summary"
+    text = BeautifulSoup(raw, "html.parser").get_text(separator=" ")
+    return " ".join(text.split()), field
+
+
+FEED_CHECK_THRESHOLDS = (200, 300, 500, 700)
+
+
+def feed_check(feeds: list[dict]) -> None:
+    """
+    FEED_CHECK=1: проверка лент без Claude и без базы. Печатает, сколько текста
+    дают записи каждого источника, чтобы выбрать MIN_TEXT_LENGTH по данным.
+    """
+    def pct(sorted_vals: list[int], q: float) -> int:
+        return sorted_vals[min(len(sorted_vals) - 1, int(q * len(sorted_vals)))]
+
+    for feed_cfg in feeds:
+        name = feed_cfg["name"]
+        print(f"\n{'═' * 70}\n{name}  {feed_cfg['url']}")
+        try:
+            feed = feedparser.parse(feed_cfg["url"])
+        except Exception as e:
+            print(f"  ОШИБКА: {e}")
+            continue
+        entries = feed.entries
+        print(f"  HTTP: {feed.get('status', '?')}  записей: {len(entries)}"
+              + (f"  ОШИБКА РАЗБОРА: {feed.get('bozo_exception')}" if feed.get("bozo") else ""))
+        if not entries:
+            continue
+
+        print(f"  поля первой записи: {', '.join(sorted(entries[0].keys()))}")
+        rows = []
+        for e in entries:
+            body, field = _entry_body(e)
+            url, title = e.get("link", ""), e.get("title", "")
+            rows.append({"len": len(body), "field": field, "body": body, "title": title, "url": url,
+                         "premium": is_premium(e, url, title),
+                         "has_date": bool(e.get("published_parsed")),
+                         "has_author": bool(e.get("author") or e.get("dc_creator") or e.get("authors"))})
+
+        lens = sorted(r["len"] for r in rows)
+        fields = {f: sum(r["field"] == f for r in rows) for f in ("content", "summary", "—")}
+        print(f"  поле текста: content={fields['content']} summary={fields['summary']} нет={fields['—']}")
+        print(f"  длина текста: мин {lens[0]} | 25% {pct(lens, .25)} | медиана {pct(lens, .5)}"
+              f" | 75% {pct(lens, .75)} | макс {lens[-1]}")
+        passing = "  ".join(f">={t}: {sum(l >= t for l in lens)}/{len(lens)}" for t in FEED_CHECK_THRESHOLDS)
+        print(f"  проходят порог: {passing}")
+        print(f"  платных (по нашим признакам): {sum(r['premium'] for r in rows)}"
+              f" | с датой: {sum(r['has_date'] for r in rows)} | с автором: {sum(r['has_author'] for r in rows)}")
+
+        # Примеры: самая короткая, медианная и самая длинная запись
+        by_len = sorted(rows, key=lambda r: r["len"])
+        for label, r in (("короткая", by_len[0]), ("медиана", by_len[len(by_len) // 2]), ("длинная", by_len[-1])):
+            tail = f" … {r['body'][-80:]}" if r["len"] > 300 else ""
+            print(f"\n  [{label}, {r['len']} симв., {r['field']}]{' [ПЛАТНАЯ]' if r['premium'] else ''}"
+                  f"\n    {r['title']}\n    {r['url']}\n    «{r['body'][:220]}{tail}»")
+    print(f"\n{'═' * 70}\nСейчас MIN_TEXT_LENGTH = {MIN_TEXT_LENGTH}, берутся первые 20 записей каждой ленты.")
+
+
 def fetch_articles(feeds: list[dict]) -> list[dict]:
     """Собирает статьи со всех фидов."""
     articles = []
@@ -326,12 +393,7 @@ def fetch_articles(feeds: list[dict]) -> list[dict]:
             for entry in feed.entries[:20]:
                 title = entry.get("title", "").strip()
                 url   = entry.get("link", "").strip()
-                body  = ""
-                if "content" in entry:
-                    body = entry.content[0].get("value", "")
-                elif "summary" in entry:
-                    body = entry.get("summary", "")
-                body = BeautifulSoup(body, "html.parser").get_text(separator=" ").strip()
+                body, _ = _entry_body(entry)
 
                 if not url or not title:
                     continue
@@ -638,6 +700,11 @@ def _env_flag(name: str) -> bool:
 
 
 def main():
+    if _env_flag("FEED_CHECK"):
+        log.info("── FEED_CHECK: проверка лент (без Claude, без базы) ──")
+        feed_check(RSS_FEEDS)
+        return
+
     dry_run   = _env_flag("DRY_RUN")
     force_run = _env_flag("FORCE_RUN")
 

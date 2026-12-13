@@ -20,6 +20,10 @@ on:
         description: "Сделать выпуск сейчас. DRY_RUN: печатать посты в лог, не отправлять в Telegram"
         type: boolean
         default: true
+      feed_check:
+        description: "Только проверить RSS-ленты (без Claude, бесплатно)"
+        type: boolean
+        default: false
 
 # Два запуска не должны работать одновременно с одной базой.
 # База (накопленные статьи, история публикаций) живёт в actions/cache;
@@ -34,10 +38,10 @@ jobs:
 
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Restore DB cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: published.db
           key: published-db-${{ github.run_id }}-${{ github.run_attempt }}
@@ -45,7 +49,7 @@ jobs:
             published-db-
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: "pip"
@@ -61,6 +65,7 @@ jobs:
           PUBLISH_ENABLED: ${{ vars.PUBLISH_ENABLED }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_FEED_CHECK: ${{ inputs.feed_check }}
         run: |
           dry_run=1
           if [ "$PUBLISH_ENABLED" = "true" ]; then
@@ -70,6 +75,7 @@ jobs:
           fi
           force_run=0
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then force_run=1; fi
+          if [ "$INPUT_FEED_CHECK" = "true" ]; then echo "FEED_CHECK=1" >> "$GITHUB_ENV"; fi
           echo "DRY_RUN=$dry_run" >> "$GITHUB_ENV"
           echo "FORCE_RUN=$force_run" >> "$GITHUB_ENV"
           echo "DRY_RUN=$dry_run FORCE_RUN=$force_run"
